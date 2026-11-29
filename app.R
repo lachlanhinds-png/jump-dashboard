@@ -1592,8 +1592,9 @@ server <- function(input, output, session) {
         hov <- paste0("<b>", d$who, ", age ", ages, "</b><br>", m$nm, ": ", ifelse(is.na(y), "-", formatC(y, format = "f", digits = 1, big.mark = ",")),
                       "<br>", ifelse(is.na(i), "", paste0(round(d$ind$weeks[i], 1), " weeks of data", ifelse(part, " (part of the year)", ""))))
         p <- add_trace(p, x = labels, y = y, type = "bar", name = paste0(d$who, " - ", m$nm), yaxis = ax,
-                       marker = list(color = ifelse(part, rgba(m$col, 0.3), rgba(m$col, 0.6)),
-                                     pattern = list(shape = "/", size = 6, solidity = 0.35, fgcolor = rgba(m$col, 0.95))),
+                       marker = list(color = ifelse(part, rgba(m$col, 0.45), rgba(m$col, 0.8)),
+                                     pattern = list(shape = "/", size = 7, solidity = 0.55, fgcolor = rgba(m$col, 1)),
+                                     line = list(color = rgba(m$col, 1), width = 1.8)),
                        offsetgroup = paste0("ind_", m$k), alignmentgroup = "ages",
                        text = hov, textposition = "none", hovertemplate = "%{text}<extra></extra>")
       }
