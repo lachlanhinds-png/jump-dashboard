@@ -1276,7 +1276,7 @@ server <- function(input, output, session) {
     tv <- tv[is.finite(tv)]
     mi <- metric_info()
     u <- mi$unit
-    validate(need(length(tv) > 0, if (mi$height) "No IMA heights stored for this athlete and date range yet. Heights are filled in when a session is refreshed from Catapult (Refresh these dates, or the GitHub 'Run workflow' button in full mode for older sessions)." else "No jumps in this range."))
+    shiny::validate(shiny::need(length(tv) > 0, if (mi$height) "No IMA heights stored for this athlete and date range yet. Heights are filled in when a session is refreshed from Catapult (Refresh these dates, or the GitHub 'Run workflow' button in full mode for older sessions)." else "No jumps in this range."))
     pad <- if (mi$height) 0.05 else 0.25
     y_lo <- floor((min(tv) - pad) * 20) / 20
     y_hi <- ceiling((max(tv) + pad) * 20) / 20
