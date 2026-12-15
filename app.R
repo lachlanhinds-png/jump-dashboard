@@ -1397,7 +1397,7 @@ server <- function(input, output, session) {
   })
 
   output$pl_header <- renderText({
-    paste0("Player Load intensity \u2013 minutes above a PL/min rate", if (!is.null(input$athlete)) paste0(" \u2013 ", input$athlete) else "")
+    paste0("Worse Case Scenario - Match (3 minutes)", if (!is.null(input$athlete)) paste0(" \u2013 ", input$athlete) else "")
   })
 
   output$pl_note <- renderText({
@@ -1445,7 +1445,7 @@ server <- function(input, output, session) {
     cols <- c("209,96,77", "226,177,60", "79,179,169", "111,140,163", "176,156,255")
     p <- plot_ly()
     for (j in seq_along(thr)) {
-      p <- p %>% add_trace(x = lab, y = round(m[, j], 1), type = "bar", name = paste0("Greater than or equal to ", thr[j], " PL/min",
+      p <- p %>% add_trace(x = lab, y = round(m[, j], 1), type = "bar", name = paste0("\u2265 ", thr[j], " PL/min",
                                          if (isTRUE(all.equal(thr[j], 6))) " (Defender)" else if (isTRUE(all.equal(thr[j], 7))) " (Blocker)" else ""),
                            marker = list(color = paste0("rgb(", cols[j], ")")),
                            text = ifelse(m[, j] > 0, round(m[, j], 1), ""), textposition = "outside",
