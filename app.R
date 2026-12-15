@@ -65,7 +65,7 @@ MAX_SESSION_SECONDS <- 4 * 3600
 clean_duration <- function(x) { x <- as.numeric(x); ifelse(!is.na(x) & x > MAX_SESSION_SECONDS, NA_real_, x) }
 
 DB_COLUMNS <- c("activity_id", "activity_name", "athlete_id", "athlete_name",
-                "start_time", "end_time", "jump_attribute", "basketball_load", "period_name")
+                "start_time", "end_time", "jump_attribute", "basketball_load", "period_name", "ima_height")
 
 get_db_con <- function() {
   DBI::dbConnect(
@@ -159,6 +159,7 @@ sync_jumps <- function(d, start_date, end_date) {
   if (has_rows) {
     for (col in setdiff(DB_COLUMNS, colnames(d))) d[[col]] <- NA
     d <- d[, DB_COLUMNS, drop = FALSE]
+    d$ima_height <- suppressWarnings(as.numeric(d$ima_height))   # all-blank would otherwise be stored as true/false
     # start/end times are stored as whole seconds (bigint), so round them here the
     # same way - otherwise fractional times never match the stored copy and every
     # stored row would look "missing from Catapult".
@@ -174,6 +175,7 @@ sync_jumps <- function(d, start_date, end_date) {
   s_epoch <- num(as.numeric(as.POSIXct(format(as.Date(start_date)), tz = LOCAL_TZ)))
   e_epoch <- num(as.numeric(as.POSIXct(format(as.Date(end_date)), tz = LOCAL_TZ)) + 86400)
 
+  DBI::dbExecute(con, "ALTER TABLE jumps ADD COLUMN IF NOT EXISTS ima_height double precision")
   if (has_rows) DBI::dbWriteTable(con, "jumps_staging", d, temporary = TRUE, overwrite = TRUE)
 
   # Rows inside activities Catapult returned in full, that Catapult no longer has.
@@ -405,7 +407,43 @@ safe_nrow <- function(x) {
   length(x)
 }
 
-fetch_jump_data <- function(token, start_date, end_date, on_progress = function(msg, amount = 0) NULL) {
+# ---------- IMA jump height ----------
+# Catapult's IMA jump events carry a height; the indoor (basketball) events don't. Each indoor
+# jump gets the height of the IMA jump whose time window overlaps it - one IMA jump per indoor
+# jump, closest first. Indoor jumps with no IMA jump alongside them are left blank.
+extract_ima_events <- function(res) {
+  if (is.null(res) || is.null(res$data) || length(res$data) == 0) return(NULL)
+  x <- tryCatch(as_tibble(res), error = function(e) NULL)
+  if (is.null(x)) return(NULL)
+  if ("data" %in% colnames(x)) x <- tryCatch(unnest(x, cols = c(`data`)), error = function(e) NULL)
+  if (is.null(x)) return(NULL)
+  if ("ima_jump" %in% colnames(x)) x <- tryCatch(unnest(x, cols = c(`ima_jump`)), error = function(e) NULL)
+  if (is.null(x) || !all(c("start_time", "end_time", "height") %in% colnames(x))) {
+    message("  IMA events came back without start_time/end_time/height - heights left blank for this athlete")
+    return(NULL)
+  }
+  x
+}
+
+match_ima_height <- function(ev, ima) {
+  h <- rep(NA_real_, nrow(ev))
+  if (is.null(ima) || nrow(ima) == 0 || nrow(ev) == 0) return(h)
+  s <- as.numeric(ev$start_time); e <- as.numeric(ev$end_time)
+  is_ <- as.numeric(ima$start_time); ie <- as.numeric(ima$end_time); ih <- suppressWarnings(as.numeric(ima$height))
+  cand <- which(outer(s, ie, "<") & outer(e, is_, ">"), arr.ind = TRUE)   # rows = indoor jump, cols = IMA jump
+  if (nrow(cand) == 0) return(h)
+  dist <- abs((s[cand[, 1]] + e[cand[, 1]]) / 2 - (is_[cand[, 2]] + ie[cand[, 2]]) / 2)
+  used_e <- logical(length(s)); used_i <- logical(length(is_))
+  for (k in order(dist)) {
+    i <- cand[k, 1]; j <- cand[k, 2]
+    if (used_e[i] || used_i[j]) next
+    h[i] <- ih[j]; used_e[i] <- TRUE; used_i[j] <- TRUE
+  }
+  h
+}
+
+fetch_jump_data <- function(token, start_date, end_date, on_progress = function(msg, amount = 0) NULL,
+                            with_ima = TRUE) {
   on_progress("Fetching activity list...", 0.05)
   activities <- catapult_get(paste0(BASE_URL, "/activities"), token)
   if (safe_nrow(activities) == 0) stop("No activities returned - check your token and region.")
@@ -484,6 +522,16 @@ fetch_jump_data <- function(token, start_date, end_date, on_progress = function(
         if ("data" %in% colnames(player_data)) player_data <- player_data %>% unnest(cols = c(`data`))
         if ("basketball" %in% colnames(player_data)) player_data <- player_data %>% unnest(cols = c(`basketball`))
         if ("jump_attribute" %in% colnames(player_data)) player_data <- player_data %>% filter(jump_attribute > 0)
+
+        # IMA jump height for each indoor jump (see match_ima_height). A failed IMA request
+        # skips the activity, like any other failed call, so it is retried next time.
+        if (isTRUE(with_ima)) {
+          ima <- tryCatch(
+            catapult_get(jump_url, token, query = list(event_types = "ima_jump")),
+            error = function(e) { activity_ok <<- FALSE; NULL }
+          )
+          player_data$ima_height <- match_ima_height(player_data, extract_ima_events(ima))
+        }
 
         player_data$period_name <- if (!is.null(periods) && "start_time" %in% colnames(player_data)) {
           vapply(player_data$start_time, function(t) {
@@ -679,20 +727,22 @@ theme <- bs_theme(
 # Monday of the week a date falls in (Mon-Sun weeks, locale independent).
 week_start <- function(x) x - (as.integer(format(x, "%u")) - 1L)
 
-# One row per session: jump counts, max, and the average of the top-N jumps.
+# Max / top-N average that ignore blanks (a jump with no value, e.g. a high jump with no
+# IMA height), and give blank - not an error - when nothing is left.
+safe_max <- function(x) { x <- x[!is.na(x)]; if (length(x) == 0) NA_real_ else max(x) }
+top_mean <- function(x, n) { x <- sort(x[!is.na(x)], decreasing = TRUE); if (length(x) == 0) NA_real_ else mean(utils::head(x, n)) }
+top_count <- function(x, n) min(sum(!is.na(x)), n)
+
+# One row per session: jump counts, max, and the average of the top-N jumps. Counts use every
+# jump; max and the average use .metric (indoor air time, or IMA height for high jumps).
 session_stats <- function(d, topn, cut) {
-  totals <- d %>%
+  d %>%
     group_by(activity_id, activity_name) %>%
     summarise(date = min(.date, na.rm = TRUE), jumps = n(),
               high_jumps = sum(.jump_cs >= cut, na.rm = TRUE),
-              max_time_s = round(max(.jump_time_s), 2), .groups = "drop")
-  top_avgs <- d %>%
-    group_by(activity_id) %>%
-    arrange(desc(.jump_time_s), .by_group = TRUE) %>%
-    slice_head(n = topn) %>%
-    summarise(avg_time_s = round(mean(.jump_time_s), 2), n_used = n(), .groups = "drop")
-  totals %>%
-    left_join(top_avgs, by = "activity_id") %>%
+              max_time_s = round(safe_max(.metric), 2),
+              avg_time_s = round(top_mean(.metric, topn), 2),
+              n_used = top_count(.metric, topn), .groups = "drop") %>%
     arrange(date, activity_name) %>%
     mutate(session_label = paste0(activity_name, " (", format(date, "%b %d"), ")"))
 }
@@ -751,13 +801,26 @@ ui <- page_sidebar(
     tags$strong("Average = top N jumps (per session, or per week in week view)"),
     numericInput("top_n", NULL, value = 10, min = 1, max = 50),
     hr(),
-    tags$strong("Jump time axis range (seconds)"),
-    layout_columns(
-      col_widths = c(6, 6),
-      numericInput("y_min", "Min", value = NA, step = 0.1),
-      numericInput("y_max", "Max", value = NA, step = 0.1)
-    ),
-    tags$small("Leave blank for automatic: the data's range plus 0.25 s above and below, so the lines sit flatter. Type e.g. 0.9 and 1.5 to fix the axis."),
+    checkboxInput("use_height", "Show IMA jump height instead of indoor air time", value = FALSE),
+    tags$small("Off: Max and Average (top N) use the indoor air time. On: they use the IMA jump height, counting only jumps the indoor method calls high (at or above the cut-off below). Jump counts and chronic high jumps are the same either way. Heights are filled in when a session is refreshed from Catapult."),
+    hr(),
+    conditionalPanel("!input.use_height",
+      tags$strong("Jump time axis range (seconds)"),
+      layout_columns(
+        col_widths = c(6, 6),
+        numericInput("y_min", "Min", value = NA, step = 0.1),
+        numericInput("y_max", "Max", value = NA, step = 0.1)
+      )),
+    conditionalPanel("input.use_height",
+      tags$strong("Jump height axis range (metres)"),
+      layout_columns(
+        col_widths = c(6, 6),
+        numericInput("yh_min", "Min", value = NA, step = 0.05),
+        numericInput("yh_max", "Max", value = NA, step = 0.05)
+      ),
+      tags$small("Leave blank for automatic: the data's range plus 0.05 m above and below. Type e.g. 0.3 and 0.7 to fix the axis.")),
+    conditionalPanel("!input.use_height",
+      tags$small("Leave blank for automatic: the data's range plus 0.25 s above and below, so the lines sit flatter. Type e.g. 0.9 and 1.5 to fix the axis.")),
     hr(),
     tags$strong("High jump cut-off (centiseconds)"),
     numericInput("high_cut", NULL, value = 82, min = 1, max = 300),
@@ -985,12 +1048,29 @@ server <- function(input, output, session) {
       NA_real_
     }
     d$.jump_time_s <- d$.jump_cs * 0.01
+    # What Max and Average (top N) are worked out from: indoor air time, or - when the tick box
+    # is on - the IMA height of jumps the indoor method counts as high (blank if there is none).
+    d$.height <- if ("ima_height" %in% colnames(d)) suppressWarnings(as.numeric(d$ima_height)) else rep(NA_real_, nrow(d))
+    d$.metric <- if (isTRUE(input$use_height)) {
+      ifelse(!is.na(d$.jump_cs) & d$.jump_cs >= high_cut_val() & !is.na(d$.height), d$.height, NA_real_)
+    } else {
+      d$.jump_time_s
+    }
     d
   })
 
   # High-jump cut-off in centiseconds (default 82, which reproduces OpenField's High counts).
   high_cut_val <- reactive({
     if (is.null(input$high_cut) || is.na(input$high_cut)) 82 else input$high_cut
+  })
+
+  # Labels and units for whichever measure is showing.
+  metric_info <- reactive({
+    if (isTRUE(input$use_height)) {
+      list(avg = "Avg Height, Top N (m)", max = "Max Height (m)", unit = "m", axis = "IMA Jump Height (m)", height = TRUE)
+    } else {
+      list(avg = "Avg Time, Top N (s)", max = "Max Time (s)", unit = "s", axis = "Jump Time (s)", height = FALSE)
+    }
   })
 
   output$athlete_ui <- renderUI({
@@ -1066,18 +1146,13 @@ server <- function(input, output, session) {
     req(nrow(d) > 0)
     topn <- top_n_val()
     cut <- high_cut_val()
-    totals <- d %>%
+    d %>%
       group_by(.week) %>%
       summarise(sessions = n_distinct(activity_id), jumps = n(),
                 high_jumps = sum(.jump_cs >= cut, na.rm = TRUE),
-                max_time_s = round(max(.jump_time_s), 2), .groups = "drop")
-    top_avgs <- d %>%
-      group_by(.week) %>%
-      arrange(desc(.jump_time_s), .by_group = TRUE) %>%
-      slice_head(n = topn) %>%
-      summarise(avg_time_s = round(mean(.jump_time_s), 2), n_used = n(), .groups = "drop")
-    totals %>%
-      left_join(top_avgs, by = ".week") %>%
+                max_time_s = round(safe_max(.metric), 2),
+                avg_time_s = round(top_mean(.metric, topn), 2),
+                n_used = top_count(.metric, topn), .groups = "drop") %>%
       rename(week = .week) %>%
       arrange(week) %>%
       mutate(week_label = paste0("Wk ", format(week, "%b %d")),
@@ -1130,10 +1205,9 @@ server <- function(input, output, session) {
     req(nrow(d) > 0)
     topn <- top_n_val()
     d$.week <- week_start(d$.date)
-    mx <- d %>% group_by(.week) %>% summarise(max_time_s = max(.jump_time_s), .groups = "drop")
-    av <- d %>% group_by(.week) %>% arrange(desc(.jump_time_s), .by_group = TRUE) %>%
-      slice_head(n = topn) %>% summarise(avg_time_s = mean(.jump_time_s), .groups = "drop")
-    w <- left_join(mx, av, by = ".week") %>% arrange(.week)
+    w <- d %>% group_by(.week) %>%
+      summarise(max_time_s = safe_max(.metric), avg_time_s = top_mean(.metric, topn), .groups = "drop") %>%
+      arrange(.week)
     t <- as.numeric(w$.week) / 7
     data.frame(week = w$.week,
                ew_max = ewma_time(w$max_time_s, t, ewma_half()),
@@ -1171,6 +1245,15 @@ server <- function(input, output, session) {
 
   output$trend_header <- renderText({
     n <- top_n_val()
+    if (isTRUE(input$use_height)) {
+      return(if (is_week()) {
+        paste0("Weekly IMA Jump Height Trend (Mon–Sun): max and average of the top ", n, " IMA heights among the week's high indoor jumps (>= ",
+               high_cut_val(), "), with total and high jump counts per week, and chronic high jumps (average per week over the previous 4 full weeks, shaded)")
+      } else {
+        paste0("IMA Jump Height Trend (max, average of top ", n, " IMA heights among high indoor jumps >= ", high_cut_val(),
+               ") with total and high jump counts per session, and chronic high jumps (average per day over the previous 28 days, shaded)")
+      })
+    }
     if (is_week()) {
       paste0("Weekly Jump Time Trend (Mon–Sun): max and average of the top ", n, " jumps in the week, with total and high (>= ",
              high_cut_val(), ") jump counts per week, and chronic high jumps (average per week over the previous 4 full weeks, shaded)")
@@ -1191,14 +1274,19 @@ server <- function(input, output, session) {
     # Left (jump time) axis: wider than the data so the lines look steadier.
     tv <- c(agg$max_time_s, agg$avg_time_s)
     tv <- tv[is.finite(tv)]
-    req(length(tv) > 0)
-    y_lo <- floor((min(tv) - 0.25) * 20) / 20
-    y_hi <- ceiling((max(tv) + 0.25) * 20) / 20
-    if (!is.null(input$y_min) && !is.na(input$y_min)) y_lo <- input$y_min
-    if (!is.null(input$y_max) && !is.na(input$y_max)) y_hi <- input$y_max
+    mi <- metric_info()
+    u <- mi$unit
+    validate(need(length(tv) > 0, if (mi$height) "No IMA heights stored for this athlete and date range yet. Heights are filled in when a session is refreshed from Catapult (Refresh these dates, or the GitHub 'Run workflow' button in full mode for older sessions)." else "No jumps in this range."))
+    pad <- if (mi$height) 0.05 else 0.25
+    y_lo <- floor((min(tv) - pad) * 20) / 20
+    y_hi <- ceiling((max(tv) + pad) * 20) / 20
+    lo_in <- if (mi$height) input$yh_min else input$y_min
+    hi_in <- if (mi$height) input$yh_max else input$y_max
+    if (!is.null(lo_in) && !is.na(lo_in)) y_lo <- lo_in
+    if (!is.null(hi_in) && !is.na(hi_in)) y_hi <- hi_in
     if (y_hi <= y_lo) {   # nonsense typed in - fall back to automatic
-      y_lo <- floor((min(tv) - 0.25) * 20) / 20
-      y_hi <- ceiling((max(tv) + 0.25) * 20) / 20
+      y_lo <- floor((min(tv) - pad) * 20) / 20
+      y_hi <- ceiling((max(tv) + pad) * 20) / 20
     }
     p <- plot_ly(agg, x = ~label)
     # Chronic: rolling average of high jumps (rest days/weeks = 0), drawn first
@@ -1227,18 +1315,18 @@ server <- function(input, output, session) {
                 marker = list(color = "rgba(209,96,77,0.55)")) %>%
       # Lines: jump time (left axis).
       add_trace(y = ~max_time_s, name = "Max", type = "scatter", mode = "lines+markers",
-                text = ~hover, hovertemplate = "<b>%{text}</b><br>Max: %{y:.2f} s<extra></extra>",
+                text = ~hover, hovertemplate = paste0("<b>%{text}</b><br>Max: %{y:.2f} ", u, "<extra></extra>"),
                 line = list(color = max_col), marker = list(color = max_col)) %>%
       add_trace(y = ~avg_time_s, name = "Average (top N)", type = "scatter", mode = "lines+markers",
-                text = ~hover, hovertemplate = "<b>%{text}</b><br>Average (top N): %{y:.2f} s<extra></extra>",
+                text = ~hover, hovertemplate = paste0("<b>%{text}</b><br>Average (top N): %{y:.2f} ", u, "<extra></extra>"),
                 line = list(color = avg_col), marker = list(color = avg_col))
     if (show_ew) {
       p <- p %>%
         add_trace(y = ~ew_max, name = "Max - smoothed trend", type = "scatter", mode = "lines", connectgaps = TRUE,
-                  text = ~hover, hovertemplate = "<b>%{text}</b><br>Max trend: %{y:.2f} s<extra></extra>",
+                  text = ~hover, hovertemplate = paste0("<b>%{text}</b><br>Max trend: %{y:.2f} ", u, "<extra></extra>"),
                   line = list(color = "#E3B23C", width = 4.5, shape = "spline", smoothing = 0.6)) %>%
         add_trace(y = ~ew_avg, name = "Average - smoothed trend", type = "scatter", mode = "lines", connectgaps = TRUE,
-                  text = ~hover, hovertemplate = "<b>%{text}</b><br>Average trend: %{y:.2f} s<extra></extra>",
+                  text = ~hover, hovertemplate = paste0("<b>%{text}</b><br>Average trend: %{y:.2f} ", u, "<extra></extra>"),
                   line = list(color = "#4FB3A9", width = 4.5, shape = "spline", smoothing = 0.6))
     }
     p %>%
@@ -1248,7 +1336,7 @@ server <- function(input, output, session) {
         font = list(color = "#EDE3CE", size = 10),
         xaxis = list(title = "", showgrid = FALSE, automargin = TRUE, tickangle = -45, tickfont = list(size = 10),
                      categoryorder = "array", categoryarray = agg$label),
-        yaxis = list(title = "Jump Time (s)", showgrid = FALSE, zeroline = FALSE, automargin = TRUE, dtick = 0.1,
+        yaxis = list(title = mi$axis, showgrid = FALSE, zeroline = FALSE, automargin = TRUE, dtick = if (mi$height) 0.05 else 0.1,
                      range = c(y_lo, y_hi),
                      titlefont = list(size = 11), tickfont = list(size = 9)),
         yaxis2 = list(title = "# Jumps", overlaying = "y", side = "right", showgrid = FALSE, zeroline = FALSE,
@@ -1274,14 +1362,16 @@ server <- function(input, output, session) {
         date = min(.date, na.rm = TRUE),
         jumps = n(),
         high_jumps = sum(.jump_cs >= cut, na.rm = TRUE),
-        max_time_s = round(max(.jump_time_s), 2),
-        avg_time_s = round(mean(sort(.jump_time_s, decreasing = TRUE)[seq_len(min(n(), n))]), 2),
-        n_used = min(n(), n),
+        max_time_s = round(safe_max(.metric), 2),
+        avg_time_s = round(top_mean(.metric, n), 2),
+        n_used = top_count(.metric, n),
         .groups = "drop"
       )
   })
 
   output$daily_table <- renderDT({
+    mi <- metric_info()
+    avg_nm <- mi$avg; max_nm <- mi$max
     cell <- "padding:4px 10px;"
     child_table <- function(first_header, body_rows) {
       paste0(
@@ -1289,8 +1379,8 @@ server <- function(input, output, session) {
         "<tr style='color:#7C93A2;font-size:11px;'>",
         "<td style='", cell, "'>", first_header, "</td>",
         "<td style='", cell, "'>Jumps</td><td style='", cell, "'>High Jumps</td>",
-        "<td style='", cell, "'>Avg Time, Top N (s)</td><td style='", cell, "'>N Used</td>",
-        "<td style='", cell, "'>Max Time (s)</td></tr>",
+        "<td style='", cell, "'>", mi$avg, "</td><td style='", cell, "'>N Used</td>",
+        "<td style='", cell, "'>", mi$max, "</td></tr>",
         body_rows, "</table>"
       )
     }
@@ -1317,9 +1407,9 @@ server <- function(input, output, session) {
           Sessions = sessions,
           Jumps = jumps,
           `High Jumps` = high_jumps,
-          `Avg Time, Top N (s)` = avg_time_s,
+          !!avg_nm := avg_time_s,
           `N Used` = n_used,
-          `Max Time (s)` = max_time_s,
+          !!max_nm := max_time_s,
           key = as.character(week)
         )
       topn <- top_n_val()
@@ -1347,9 +1437,9 @@ server <- function(input, output, session) {
           Date = date,
           Jumps = jumps,
           `High Jumps` = high_jumps,
-          `Avg Time, Top N (s)` = avg_time_s,
+          !!avg_nm := avg_time_s,
           `N Used` = n_used,
-          `Max Time (s)` = max_time_s,
+          !!max_nm := max_time_s,
           key = as.character(activity_id)
         )
 
@@ -1829,6 +1919,8 @@ server <- function(input, output, session) {
     },
     content = function(file) {
       who <- req(input$athlete)
+      mi <- metric_info()
+      avg_nm <- mi$avg; max_nm <- mi$max
       if (is_week()) {
         out <- week_summary() %>% arrange(desc(week)) %>%
           transmute(
@@ -1838,9 +1930,9 @@ server <- function(input, output, session) {
             Sessions = sessions,
             Jumps = jumps,
             `High Jumps` = high_jumps,
-            `Avg Time, Top N (s)` = avg_time_s,
+            !!avg_nm := avg_time_s,
             `N Used` = n_used,
-            `Max Time (s)` = max_time_s
+            !!max_nm := max_time_s
           )
       } else {
         out <- session_summary() %>% arrange(desc(date), activity_name) %>%
@@ -1850,9 +1942,9 @@ server <- function(input, output, session) {
             Date = format(date, "%Y-%m-%d"),
             Jumps = jumps,
             `High Jumps` = high_jumps,
-            `Avg Time, Top N (s)` = avg_time_s,
+            !!avg_nm := avg_time_s,
             `N Used` = n_used,
-            `Max Time (s)` = max_time_s
+            !!max_nm := max_time_s
           )
       }
       write.csv(out, file, row.names = FALSE, na = "")
