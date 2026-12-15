@@ -733,6 +733,33 @@ safe_max <- function(x) { x <- x[!is.na(x)]; if (length(x) == 0) NA_real_ else m
 top_mean <- function(x, n) { x <- sort(x[!is.na(x)], decreasing = TRUE); if (length(x) == 0) NA_real_ else mean(utils::head(x, n)) }
 top_count <- function(x, n) min(sum(!is.na(x)), n)
 
+# Outlier jumps: for each athlete, the cut-off is their median high jump plus k times the MAD
+# (median absolute deviation, scaled like a standard deviation - the "modified z-score" rule),
+# worked out over their last 12 months of high jumps (the 365 days ending at their newest high
+# jump) so a peaking block is judged against the whole year, not against itself. Only the upper
+# tail is flagged. An athlete with under 30 high jumps in that window (or no spread) gets no
+# cut-off, so nothing is removed. Returns the flag per jump and each athlete's cut-off.
+flag_outliers <- function(metric, athlete, date, jump_cs, cut, k, days = 365, min_n = 30) {
+  ath <- as.character(athlete)
+  dnum <- as.numeric(date)
+  ok <- !is.na(metric) & !is.na(jump_cs) & jump_cs >= cut & !is.na(ath) & !is.na(dnum)
+  if (!any(ok)) return(list(flag = rep(FALSE, length(metric)), thr = numeric()))
+  newest <- tapply(dnum[ok], ath[ok], max)
+  newest_row <- as.vector(newest)[match(ath, names(newest))]   # each row's athlete's newest high-jump day
+  base <- ok & dnum >= newest_row - (days - 1)
+  base[is.na(base)] <- FALSE
+  idx <- split(which(base), ath[base])
+  thr <- vapply(idx, function(i) {
+    x <- metric[i]
+    if (length(x) < min_n) return(Inf)
+    s <- stats::mad(x)
+    if (!is.finite(s) || s <= 0) return(Inf)
+    stats::median(x) + k * s
+  }, numeric(1))
+  lim <- unname(thr[ath])
+  list(flag = ok & !is.na(lim) & metric > lim, thr = thr)
+}
+
 # Match / event sessions (shaded on the Overview graph): the session name contains one of
 # Qual, Pool, Rnd, Quarter, Semi, Bronze or Gold at the start of a word, any capitalisation
 # ("Qual 1", "Pool A", "Rnd 2", "Quarter Final", "Semi Final", "Bronze Medal", "Gold Medal").
@@ -751,7 +778,8 @@ session_stats <- function(d, topn, cut) {
               high_jumps = sum(.jump_cs >= cut, na.rm = TRUE),
               max_time_s = round(safe_max(.metric), 2),
               avg_time_s = round(top_mean(.metric, topn), 2),
-              n_used = top_count(.metric, topn), .groups = "drop") %>%
+              n_used = top_count(.metric, topn),
+              n_outliers = sum(.outlier, na.rm = TRUE), .groups = "drop") %>%
     arrange(date, activity_name) %>%
     mutate(session_label = paste0(activity_name, " (", format(date, "%b %d"), ")"))
 }
@@ -810,8 +838,14 @@ ui <- page_sidebar(
     tags$strong("Average = top N jumps (per session, or per week in week view)"),
     numericInput("top_n", NULL, value = 10, min = 1, max = 50),
     hr(),
-    checkboxInput("use_height", "Show IMA jump height instead of indoor air time", value = FALSE),
+    checkboxInput("use_height", "Show IMA jump height instead of indoor air time", value = TRUE),
     tags$small("Off: Max and Average (top N) use the indoor air time. On: they use the IMA jump height, counting only jumps the indoor method calls high (at or above the cut-off below). Jump counts and chronic high jumps are the same either way. Heights are filled in when a session is refreshed from Catapult."),
+    hr(),
+    checkboxInput("excl_outliers", "Exclude outlier jumps", value = TRUE),
+    conditionalPanel("input.excl_outliers",
+      numericInput("outlier_k", "Outlier sensitivity (MADs above the athlete's median; lower = stricter)", value = 3.5, min = 1, max = 10, step = 0.5),
+      tags$small(textOutput("outlier_note"))),
+    tags$small("Drops implausibly high jumps (a sensor glitch, say) before Max and Average (top N) are worked out, so both, and their smoothed trends, are cleaner. A jump is an outlier when it is more than this many MADs (a robust version of a standard deviation) above the athlete's median high jump over their last 12 months. Jump counts are not changed. Works for indoor air time and IMA height."),
     hr(),
     conditionalPanel("!input.use_height",
       tags$strong("Jump time axis range (seconds)"),
@@ -1065,7 +1099,29 @@ server <- function(input, output, session) {
     } else {
       d$.jump_time_s
     }
+    # Outlier exclusion: flagged jumps are blanked in .metric, so Max, Average (top N) and the
+    # smoothed trends skip them. Counts use .jump_cs and are not affected.
+    d$.outlier <- rep(FALSE, nrow(d))
+    if (isTRUE(input$excl_outliers)) {
+      k <- if (is.null(input$outlier_k) || is.na(input$outlier_k) || input$outlier_k <= 0) 3.5 else input$outlier_k
+      fo <- flag_outliers(d$.metric, d$athlete_name, d$.date, d$.jump_cs, high_cut_val(), k)
+      d$.outlier <- fo$flag
+      d$.metric[fo$flag] <- NA_real_
+      attr(d, "outlier_thr") <- fo$thr
+    }
     d
+  })
+
+  # How many jumps were excluded in the chosen window, and the athlete's cut-off.
+  output$outlier_note <- renderText({
+    req(isTRUE(input$excl_outliers), input$athlete)
+    d <- athlete_data()
+    n <- sum(d$.outlier, na.rm = TRUE)
+    thr <- attr(shaped(), "outlier_thr")
+    th <- if (!is.null(thr) && input$athlete %in% names(thr)) thr[[input$athlete]] else NA_real_
+    u <- metric_info()$unit
+    msg <- if (is.finite(th)) paste0("Cut-off for this athlete: ", format(round(th, 2), nsmall = 2), " ", u, ".") else "Not enough high jumps in the last 12 months to set a cut-off, so none are excluded."
+    paste0(n, " outlier jump", if (n == 1) "" else "s", " excluded in this date range. ", msg)
   })
 
   # High-jump cut-off in centiseconds (default 82, which reproduces OpenField's High counts).
@@ -1161,7 +1217,8 @@ server <- function(input, output, session) {
                 high_jumps = sum(.jump_cs >= cut, na.rm = TRUE),
                 max_time_s = round(safe_max(.metric), 2),
                 avg_time_s = round(top_mean(.metric, topn), 2),
-                n_used = top_count(.metric, topn), .groups = "drop") %>%
+                n_used = top_count(.metric, topn),
+                n_outliers = sum(.outlier, na.rm = TRUE), .groups = "drop") %>%
       rename(week = .week) %>%
       arrange(week) %>%
       mutate(week_label = paste0("Wk ", format(week, "%b %d")),
@@ -1968,7 +2025,8 @@ server <- function(input, output, session) {
             `High Jumps` = high_jumps,
             !!avg_nm := avg_time_s,
             `N Used` = n_used,
-            !!max_nm := max_time_s
+            !!max_nm := max_time_s,
+            `Outliers Excluded` = n_outliers
           )
       } else {
         out <- session_summary() %>% arrange(desc(date), activity_name) %>%
@@ -1980,7 +2038,8 @@ server <- function(input, output, session) {
             `High Jumps` = high_jumps,
             !!avg_nm := avg_time_s,
             `N Used` = n_used,
-            !!max_nm := max_time_s
+            !!max_nm := max_time_s,
+            `Outliers Excluded` = n_outliers
           )
       }
       write.csv(out, file, row.names = FALSE, na = "")
