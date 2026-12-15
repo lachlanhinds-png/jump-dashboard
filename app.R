@@ -1352,16 +1352,17 @@ server <- function(input, output, session) {
     # axis are 0, 1, 2 ... so row i sits at i - 1.
     top_y <- if (show_ew) ifelse(is.na(agg$ew_max), agg$max_time_s, agg$ew_max) else agg$max_time_s
     ev_idx <- which(agg$event & is.finite(top_y) & top_y > y_lo)
-    ev_fill <- "rgba(176,156,255,0.22)"
+    ev_fill <- "rgba(176,156,255,0.32)"
     ev_shapes <- lapply(ev_idx, function(i) {
       list(type = "rect", xref = "x", yref = "y", x0 = i - 1.5, x1 = i - 0.5, y0 = y_lo, y1 = top_y[i],
            fillcolor = ev_fill, line = list(width = 0), layer = "below")
     })
     if (length(ev_idx) > 0) {
       # Legend key for the shading (a trace with no points, just for its legend entry).
-      p <- p %>% add_trace(x = agg$label[1], y = NA_real_, type = "scatter", mode = "markers",
+      # The point sits just below the axis range, so it is never drawn but the legend key is.
+      p <- p %>% add_trace(x = agg$label[1], y = y_lo - 1, type = "scatter", mode = "markers",
                            name = "Match / event session", hoverinfo = "skip", showlegend = TRUE,
-                           marker = list(symbol = "square", size = 12, color = "rgba(176,156,255,0.5)"))
+                           marker = list(symbol = "square", size = 12, color = "rgba(176,156,255,0.6)"))
     }
     p %>%
       layout(
