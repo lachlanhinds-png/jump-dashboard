@@ -868,7 +868,7 @@ ui <- page_sidebar(
     hr(),
     checkboxInput("excl_outliers", "Exclude outlier jumps", value = TRUE),
     conditionalPanel("input.excl_outliers",
-      numericInput("outlier_k", "Outlier sensitivity (MADs above the athlete's median; lower = stricter)", value = 2, min = 1, max = 10, step = 0.5),
+      numericInput("outlier_k", "Outlier sensitivity (MADs above the athlete's median; lower = stricter)", value = 2.5, min = 1, max = 10, step = 0.5),
       tags$small(textOutput("outlier_note"))),
     tags$small("Drops implausibly high jumps (a sensor glitch, say) before Max and Average (top N) are worked out, so both, and their smoothed trends, are cleaner. A jump is an outlier when it is more than this many MADs (a robust version of a standard deviation) above the athlete's median high jump over their last 12 months. Jump counts are not changed. Works for indoor air time and IMA height."),
     hr(),
@@ -1143,7 +1143,7 @@ server <- function(input, output, session) {
     # smoothed trends skip them. Counts use .jump_cs and are not affected.
     d$.outlier <- rep(FALSE, nrow(d))
     if (isTRUE(input$excl_outliers)) {
-      k <- if (is.null(input$outlier_k) || is.na(input$outlier_k) || input$outlier_k <= 0) 2 else input$outlier_k
+      k <- if (is.null(input$outlier_k) || is.na(input$outlier_k) || input$outlier_k <= 0) 2.5 else input$outlier_k
       fo <- flag_outliers(d$.metric, d$athlete_name, d$.date, d$.jump_cs, high_cut_val(), k)
       d$.outlier <- fo$flag
       d$.metric[fo$flag] <- NA_real_
