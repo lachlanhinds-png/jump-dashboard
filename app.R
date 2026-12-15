@@ -569,6 +569,25 @@ lab_fetch_events <- function(token, activity_id, athlete_id, type) {
   d <- lab_tidy(catapult_get(url, token, query = list(event_types = type)))
   if (is.null(d)) return(NULL)
   colnames(d) <- sub(paste0("^", type, "\\."), "", colnames(d))
+  # Catapult returns each athlete's events as one list inside a single row. lab_tidy turns that
+  # list into JSON text, so open it back out into one row per event.
+  if (type %in% colnames(d) && !("start_time" %in% colnames(d))) {
+    keep <- setdiff(colnames(d), type)
+    parts <- lapply(seq_len(nrow(d)), function(i) {
+      txt <- d[[type]][i]
+      if (is.na(txt) || !nzchar(txt)) return(NULL)
+      ev <- tryCatch(jsonlite::fromJSON(txt, simplifyDataFrame = TRUE, flatten = TRUE), error = function(e) NULL)
+      if (is.null(ev) || !is.data.frame(ev) || nrow(ev) == 0) return(NULL)
+      for (k in keep) ev[[k]] <- rep(as.character(d[[k]][i]), nrow(ev))
+      ev
+    })
+    parts <- Filter(Negate(is.null), parts)
+    if (length(parts) == 0) return(NULL)
+    d <- as.data.frame(dplyr::bind_rows(parts), stringsAsFactors = FALSE)
+    for (nm in colnames(d)) if (is.list(d[[nm]])) {
+      d[[nm]] <- vapply(d[[nm]], function(z) if (is.null(z) || length(z) == 0) "" else as.character(jsonlite::toJSON(z, auto_unbox = TRUE)), character(1))
+    }
+  }
   d
 }
 
