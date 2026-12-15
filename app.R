@@ -733,6 +733,15 @@ safe_max <- function(x) { x <- x[!is.na(x)]; if (length(x) == 0) NA_real_ else m
 top_mean <- function(x, n) { x <- sort(x[!is.na(x)], decreasing = TRUE); if (length(x) == 0) NA_real_ else mean(utils::head(x, n)) }
 top_count <- function(x, n) min(sum(!is.na(x)), n)
 
+# Match / event sessions (shaded on the Overview graph): the session name contains one of
+# Qual, Pool, Rnd, Quarter, Semi, Bronze or Gold at the start of a word, any capitalisation
+# ("Qual 1", "Pool A", "Rnd 2", "Quarter Final", "Semi Final", "Bronze Medal", "Gold Medal").
+# "Gold Coast" is not counted - that is a place, not a gold-medal match.
+is_event_name <- function(x) {
+  x <- as.character(x)
+  !is.na(x) & grepl("\\b(qual|pool|rnd|quarter|semi|bronze|gold(?!\\s*coast))", x, ignore.case = TRUE, perl = TRUE)
+}
+
 # One row per session: jump counts, max, and the average of the top-N jumps. Counts use every
 # jump; max and the average use .metric (indoor air time, or IMA height for high jumps).
 session_stats <- function(d, topn, cut) {
@@ -852,7 +861,7 @@ ui <- page_sidebar(
           conditionalPanel("input.view_mode == 'week'",
             numericInput("ewma_half_week", "Smoothing half-life (weeks)", value = 2, min = 0.5, max = 26, step = 0.5, width = "190px")),
           tags$small(style = "flex:1; min-width:260px; padding-bottom:12px;",
-            "Thick lines are an exponentially weighted moving average of Max and Average (top N): a session or week from one half-life ago counts half as much as the latest. Longer half-life = smoother but slower to react. Days or weeks with no jumps are skipped, not counted as zero. The raw values stay as the faded lines.")),
+            "Thick lines are an exponentially weighted moving average of Max and Average (top N): a session or week from one half-life ago counts half as much as the latest. Longer half-life = smoother but slower to react. Days or weeks with no jumps are skipped, not counted as zero. The raw values stay as the faded lines. Purple shading marks match / event sessions (names containing Qual, Pool, Rnd, Quarter, Semi, Bronze or Gold), from the top of the Max smoothed trend down to the axis.")),
       plotlyOutput("trend_plot", height = 680)
     ),
     card(
@@ -1217,10 +1226,16 @@ server <- function(input, output, session) {
   # What the graph plots, in either view.
   plot_data <- reactive({
     if (is_week()) {
+      # A week counts as a match week when any of its sessions is a match / event.
+      ev_w <- week_data() %>% group_by(.week) %>%
+        summarise(event = any(is_event_name(activity_name)), .groups = "drop") %>%
+        rename(week = .week)
       w <- week_summary() %>%
         left_join(chronic_weekly() %>% select(week, chronic), by = "week") %>%
-        left_join(ewma_weekly(), by = "week")
+        left_join(ewma_weekly(), by = "week") %>%
+        left_join(ev_w, by = "week")
       data.frame(label = w$week_label, hover = paste0("Week ", w$week_range, " (", w$sessions, " sessions)"),
+                 event = !is.na(w$event) & w$event,
                  jumps = w$jumps, high_jumps = w$high_jumps,
                  max_time_s = w$max_time_s, avg_time_s = w$avg_time_s,
                  chronic = as.numeric(w$chronic),
@@ -1236,6 +1251,7 @@ server <- function(input, output, session) {
       cnt <- ave(seq_along(lab), lab, FUN = length)
       lab <- ifelse(cnt > 1, paste0(lab, " (", idx, ")"), lab)
       data.frame(label = lab, hover = paste0(s$activity_name, " - ", format(s$date, "%a %d %b")),
+                 event = is_event_name(s$activity_name),
                  jumps = s$jumps, high_jumps = s$high_jumps,
                  max_time_s = s$max_time_s, avg_time_s = s$avg_time_s,
                  chronic = as.numeric(s$chronic),
@@ -1329,8 +1345,27 @@ server <- function(input, output, session) {
                   text = ~hover, hovertemplate = paste0("<b>%{text}</b><br>Average trend: %{y:.2f} ", u, "<extra></extra>"),
                   line = list(color = "#4FB3A9", width = 4.5, shape = "spline", smoothing = 0.6))
     }
+    # Shaded blocks behind match / event sessions (names with Qual, Pool, Rnd, Quarter, Semi,
+    # Bronze, Gold): each runs from the top of the Max smoothed trend (the raw Max when the
+    # trend is off or blank there) down to the bottom of the axis, so where the aim was to
+    # peak stands out. Neighbouring sessions join up into one band. x positions on a category
+    # axis are 0, 1, 2 ... so row i sits at i - 1.
+    top_y <- if (show_ew) ifelse(is.na(agg$ew_max), agg$max_time_s, agg$ew_max) else agg$max_time_s
+    ev_idx <- which(agg$event & is.finite(top_y) & top_y > y_lo)
+    ev_fill <- "rgba(176,156,255,0.22)"
+    ev_shapes <- lapply(ev_idx, function(i) {
+      list(type = "rect", xref = "x", yref = "y", x0 = i - 1.5, x1 = i - 0.5, y0 = y_lo, y1 = top_y[i],
+           fillcolor = ev_fill, line = list(width = 0), layer = "below")
+    })
+    if (length(ev_idx) > 0) {
+      # Legend key for the shading (a trace with no points, just for its legend entry).
+      p <- p %>% add_trace(x = agg$label[1], y = NA_real_, type = "scatter", mode = "markers",
+                           name = "Match / event session", hoverinfo = "skip", showlegend = TRUE,
+                           marker = list(symbol = "square", size = 12, color = "rgba(176,156,255,0.5)"))
+    }
     p %>%
       layout(
+        shapes = ev_shapes,
         barmode = "group", bargap = 0.35,
         paper_bgcolor = "transparent", plot_bgcolor = "transparent",
         font = list(color = "#EDE3CE", size = 10),
