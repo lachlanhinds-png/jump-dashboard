@@ -844,10 +844,12 @@ ui <- page_sidebar(
     width = 300,
     dateRangeInput("dates", "Show dates", start = today_local() - 27, end = today_local()),
     layout_columns(
-      col_widths = c(6, 6),
+      col_widths = c(6, 6, 12),
       actionButton("preset_28", "Last 28 days", class = "btn-sm btn-outline-secondary w-100"),
+      actionButton("preset_90", "Last 3 months", class = "btn-sm btn-outline-secondary w-100"),
       actionButton("preset_365", "Last 12 months", class = "btn-sm btn-outline-secondary w-100")
     ),
+    uiOutput("athlete_ui"),
     hr(),
     tags$strong("Refresh from Catapult"),
     dateRangeInput("sync_dates", NULL, start = today_local() - 6, end = today_local()),
@@ -856,7 +858,6 @@ ui <- page_sidebar(
     tags$div(style = "margin-top:10px;"),
     textOutput("status"),
     hr(),
-    uiOutput("athlete_ui"),
     downloadButton("download_csv", "Export athlete's data (CSV)", class = "w-100"),
     hr(),
     tags$strong("Average = top N jumps (per session, or per week in week view)"),
@@ -867,7 +868,7 @@ ui <- page_sidebar(
     hr(),
     checkboxInput("excl_outliers", "Exclude outlier jumps", value = TRUE),
     conditionalPanel("input.excl_outliers",
-      numericInput("outlier_k", "Outlier sensitivity (MADs above the athlete's median; lower = stricter)", value = 3.5, min = 1, max = 10, step = 0.5),
+      numericInput("outlier_k", "Outlier sensitivity (MADs above the athlete's median; lower = stricter)", value = 2, min = 1, max = 10, step = 0.5),
       tags$small(textOutput("outlier_note"))),
     tags$small("Drops implausibly high jumps (a sensor glitch, say) before Max and Average (top N) are worked out, so both, and their smoothed trends, are cleaner. A jump is an outlier when it is more than this many MADs (a robust version of a standard deviation) above the athlete's median high jump over their last 12 months. Jump counts are not changed. Works for indoor air time and IMA height."),
     hr(),
@@ -925,7 +926,7 @@ ui <- page_sidebar(
     card(
       card_header(textOutput("pl_header")),
       div(class = "d-flex flex-wrap align-items-end gap-4 px-3 pt-2",
-          textInput("pl_thresholds", "Player load rate thresholds (PL/min)", value = "6, 8", width = "230px"),
+          textInput("pl_thresholds", "Player load rate thresholds (PL/min)", value = "6, 7", width = "230px"),
           selectInput("pl_view", "Group by", width = "170px",
                       choices = c("Week (Mon\u2013Sun)" = "week", "Session" = "session"), selected = "week"),
           tags$small(style = "flex:1; min-width:260px; padding-bottom:12px;",
@@ -1111,6 +1112,9 @@ server <- function(input, output, session) {
   observeEvent(input$preset_28, {
     updateDateRangeInput(session, "dates", start = today_local() - 27, end = today_local())
   })
+  observeEvent(input$preset_90, {
+    updateDateRangeInput(session, "dates", start = today_local() - 90, end = today_local())
+  })
   observeEvent(input$preset_365, {
     updateDateRangeInput(session, "dates", start = today_local() - 364, end = today_local())
   })
@@ -1139,7 +1143,7 @@ server <- function(input, output, session) {
     # smoothed trends skip them. Counts use .jump_cs and are not affected.
     d$.outlier <- rep(FALSE, nrow(d))
     if (isTRUE(input$excl_outliers)) {
-      k <- if (is.null(input$outlier_k) || is.na(input$outlier_k) || input$outlier_k <= 0) 3.5 else input$outlier_k
+      k <- if (is.null(input$outlier_k) || is.na(input$outlier_k) || input$outlier_k <= 0) 2 else input$outlier_k
       fo <- flag_outliers(d$.metric, d$athlete_name, d$.date, d$.jump_cs, high_cut_val(), k)
       d$.outlier <- fo$flag
       d$.metric[fo$flag] <- NA_real_
@@ -1425,7 +1429,10 @@ server <- function(input, output, session) {
       m <- sapply(agg, function(a) ifelse(is.na(a), 0, a))
       if (is.null(dim(m))) m <- matrix(m, ncol = length(thr))
       sess <- as.numeric(table(factor(as.character(d$.week), levels = as.character(wk))))
-      lab <- paste0("Wk ", format(wk, "%b %d"))
+      wk_end <- wk + 6
+      same_month <- format(wk, "%m") == format(wk_end, "%m")
+      lab <- paste0("Week ", as.integer(format(wk, "%V")), " (", format(wk, "%b"), " ", as.integer(format(wk, "%d")), "-",
+                    ifelse(same_month, "", paste0(format(wk_end, "%b"), " ")), as.integer(format(wk_end, "%d")), ")")
       tip <- paste0(format(wk, "%d %b"), " \u2013 ", format(wk + 6, "%d %b"), " (", sess, " session", ifelse(sess == 1, "", "s"), ")")
     } else {
       m <- mins
@@ -1438,7 +1445,8 @@ server <- function(input, output, session) {
     cols <- c("209,96,77", "226,177,60", "79,179,169", "111,140,163", "176,156,255")
     p <- plot_ly()
     for (j in seq_along(thr)) {
-      p <- p %>% add_trace(x = lab, y = round(m[, j], 1), type = "bar", name = paste0("\u2265 ", thr[j], " PL/min"),
+      p <- p %>% add_trace(x = lab, y = round(m[, j], 1), type = "bar", name = paste0("Greater than or equal to ", thr[j], " PL/min",
+                                         if (isTRUE(all.equal(thr[j], 6))) " (Defender)" else if (isTRUE(all.equal(thr[j], 7))) " (Blocker)" else ""),
                            marker = list(color = paste0("rgb(", cols[j], ")")),
                            text = ifelse(m[, j] > 0, round(m[, j], 1), ""), textposition = "outside",
                            textfont = list(size = 9), cliponaxis = FALSE,
