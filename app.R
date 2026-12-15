@@ -123,6 +123,30 @@ load_stored_dob <- function() {
   as_tibble(d)
 }
 
+# Seconds spent at each rolling-1-minute player load rate, per athlete per session
+# (activity_intensity, written by the updater). NULL if the table doesn't exist yet.
+load_stored_intensity <- function() {
+  if (!nzchar(Sys.getenv("SUPABASE_HOST"))) return(NULL)
+  con <- tryCatch(get_db_con(), error = function(e) NULL)
+  if (is.null(con)) return(NULL)
+  on.exit(DBI::dbDisconnect(con))
+  d <- tryCatch(DBI::dbGetQuery(con, "SELECT * FROM activity_intensity"), error = function(e) NULL)
+  if (is.null(d) || nrow(d) == 0) return(NULL)
+  d$start_time <- as.numeric(d$start_time)
+  d$secs <- as.numeric(d$secs)
+  d$bins <- ifelse(is.na(d$bins), "", d$bins)
+  as_tibble(d)
+}
+
+# Minutes at or above a PL/min rate for one session's stored bins (0.1 PL/min wide, bin b
+# holds rates from b/10 up to but not including (b+1)/10; the last bin is 30 and above).
+minutes_above <- function(bins, thr) {
+  cnt <- suppressWarnings(as.numeric(strsplit(bins, ",", fixed = TRUE)[[1]]))
+  cnt[is.na(cnt)] <- 0
+  k <- as.integer(round(thr * 10))
+  if (k >= length(cnt)) 0 else sum(cnt[(k + 1):length(cnt)]) / 60
+}
+
 load_stored_summary <- function() {
   if (!nzchar(Sys.getenv("SUPABASE_HOST"))) return(NULL)
   con <- tryCatch(get_db_con(), error = function(e) NULL)
@@ -899,6 +923,17 @@ ui <- page_sidebar(
       plotlyOutput("trend_plot", height = 680)
     ),
     card(
+      card_header(textOutput("pl_header")),
+      div(class = "d-flex flex-wrap align-items-end gap-4 px-3 pt-2",
+          textInput("pl_thresholds", "Player load rate thresholds (PL/min)", value = "6, 8", width = "230px"),
+          selectInput("pl_view", "Group by", width = "170px",
+                      choices = c("Week (Mon\u2013Sun)" = "week", "Session" = "session"), selected = "week"),
+          tags$small(style = "flex:1; min-width:260px; padding-bottom:12px;",
+            "Minutes each week (or session) the athlete spent at or above each rate, for the athlete and dates chosen on the left. The rate is the player load in the rolling minute up to each second, worked out from the 10 Hz data - so it shows how long was spent working hard, not just the session average OpenField gives. Type one or more thresholds separated by commas (up to 5). Only sessions whose 10 Hz data has been processed are counted; the note below says from when.")),
+      textOutput("pl_note"),
+      plotlyOutput("pl_plot", height = 420)
+    ),
+    card(
       card_header(textOutput("table_header")),
       DTOutput("daily_table")
     )
@@ -992,6 +1027,7 @@ server <- function(input, output, session) {
   raw_data <- reactiveVal(NULL)
   loads_data <- reactiveVal(tryCatch(load_stored_loads(), error = function(e) NULL))
   summary_data <- reactiveVal(tryCatch(load_stored_summary(), error = function(e) NULL))
+  intensity_data <- reactiveVal(tryCatch(load_stored_intensity(), error = function(e) NULL))
   dob_data <- reactiveVal(tryCatch(load_stored_dob(), error = function(e) NULL))
   status_msg <- reactiveVal("Loading stored data...")
 
@@ -1334,6 +1370,91 @@ server <- function(input, output, session) {
       paste0("Jump Time Trend (max, average of top ", n, " jumps) with total and high (>= ", high_cut_val(),
              ") jump counts per session, and chronic high jumps (average per day over the previous 28 days, shaded)")
     }
+  })
+
+  # ---------- Player load intensity: minutes above a PL/min threshold ----------
+  pl_thr <- reactive({
+    txt <- if (is.null(input$pl_thresholds)) "" else input$pl_thresholds
+    v <- suppressWarnings(as.numeric(strsplit(trimws(txt), "[,; ]+")[[1]]))
+    v <- v[is.finite(v) & v > 0 & v <= 30]
+    head(unique(round(v, 1)), 5)
+  })
+
+  # This athlete's processed sessions (every date we hold), with local date and week.
+  pl_all <- reactive({
+    d <- intensity_data()
+    req(input$athlete)
+    if (is.null(d)) return(NULL)
+    d <- d[d$athlete_name == input$athlete & d$secs > 0 & nzchar(d$bins), , drop = FALSE]
+    if (nrow(d) == 0) return(NULL)
+    d$.date <- to_local_date(d$start_time)
+    d$.week <- week_start(d$.date)
+    d[order(d$start_time), , drop = FALSE]
+  })
+
+  output$pl_header <- renderText({
+    paste0("Player Load intensity \u2013 minutes above a PL/min rate", if (!is.null(input$athlete)) paste0(" \u2013 ", input$athlete) else "")
+  })
+
+  output$pl_note <- renderText({
+    d <- pl_all()
+    if (is.null(d)) return("No player load intensity data stored for this athlete yet.")
+    paste0("Processed sessions for this athlete: ", nrow(d), ", from ", format(min(d$.date), "%d %b %Y"),
+           " to ", format(max(d$.date), "%d %b %Y"), ". Minutes are at or above the rate, using the rolling 1-minute player load.")
+  })
+
+  output$pl_plot <- renderPlotly({
+    d <- pl_all()
+    thr <- pl_thr()
+    req(input$dates)
+    shiny::validate(
+      shiny::need(!is.null(d), "No player load intensity data stored for this athlete yet."),
+      shiny::need(length(thr) > 0, "Type at least one threshold between 0.1 and 30 PL/min, e.g. 6, 8."))
+    by_week <- !identical(input$pl_view, "session")
+    if (by_week) {
+      d <- d[d$.week >= week_start(input$dates[1]) & d$.week <= week_start(input$dates[2]), , drop = FALSE]
+    } else {
+      d <- d[d$.date >= input$dates[1] & d$.date <= input$dates[2], , drop = FALSE]
+    }
+    shiny::validate(shiny::need(nrow(d) > 0, "No processed sessions for this athlete in the chosen dates."))
+    mins <- sapply(thr, function(t) vapply(d$bins, minutes_above, numeric(1), thr = t, USE.NAMES = FALSE))
+    if (is.null(dim(mins))) mins <- matrix(mins, ncol = length(thr))
+    if (by_week) {
+      wk <- seq(min(d$.week), max(d$.week), by = "week")
+      agg <- lapply(seq_along(thr), function(j) tapply(mins[, j], d$.week, sum)[as.character(wk)])
+      m <- sapply(agg, function(a) ifelse(is.na(a), 0, a))
+      if (is.null(dim(m))) m <- matrix(m, ncol = length(thr))
+      sess <- as.numeric(table(factor(as.character(d$.week), levels = as.character(wk))))
+      lab <- paste0("Wk ", format(wk, "%b %d"))
+      tip <- paste0(format(wk, "%d %b"), " \u2013 ", format(wk + 6, "%d %b"), " (", sess, " session", ifelse(sess == 1, "", "s"), ")")
+    } else {
+      m <- mins
+      nm <- ifelse(nchar(d$activity_name) > 28, paste0(substr(d$activity_name, 1, 27), "\u2026"), d$activity_name)
+      lab <- paste0(format(d$.date, "%a %d %b"), " \u2013 ", nm)
+      tip <- paste0(format(d$.date, "%a %d %b %Y"), "<br>", d$activity_name, "<br>Total player load ", round(d$total_pl),
+                    " (", round(d$secs / 60), " min)")
+    }
+    lab <- make.unique(lab, sep = " ")
+    cols <- c("209,96,77", "226,177,60", "79,179,169", "111,140,163", "176,156,255")
+    p <- plot_ly()
+    for (j in seq_along(thr)) {
+      p <- p %>% add_trace(x = lab, y = round(m[, j], 1), type = "bar", name = paste0("\u2265 ", thr[j], " PL/min"),
+                           marker = list(color = paste0("rgb(", cols[j], ")")),
+                           text = ifelse(m[, j] > 0, round(m[, j], 1), ""), textposition = "outside",
+                           textfont = list(size = 9), cliponaxis = FALSE,
+                           customdata = tip,
+                           hovertemplate = paste0("%{customdata}<br>Minutes \u2265 ", thr[j], " PL/min: %{y}<extra></extra>"))
+    }
+    p %>% layout(
+      barmode = "group", bargap = 0.3,
+      paper_bgcolor = "transparent", plot_bgcolor = "transparent",
+      font = list(color = "#EDE3CE", size = 10),
+      xaxis = list(title = "", showgrid = FALSE, automargin = TRUE, tickangle = -45, tickfont = list(size = 10),
+                   categoryorder = "array", categoryarray = lab),
+      yaxis = list(title = "Minutes at or above the rate", showgrid = FALSE, zeroline = FALSE, automargin = TRUE,
+                   rangemode = "tozero", titlefont = list(size = 11), tickfont = list(size = 9)),
+      legend = list(orientation = "h", x = 0, y = 1.12, font = list(size = 11)),
+      margin = list(t = 50))
   })
 
   output$table_header <- renderText({
