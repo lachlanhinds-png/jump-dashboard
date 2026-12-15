@@ -514,6 +514,139 @@ fetch_jump_data <- function(token, start_date, end_date, on_progress = function(
   all_data
 }
 
+# ---------- Jump lab: one activity + one athlete -> one CSV ----------
+# Pulls every jump source Catapult will give for ONE athlete in ONE activity -
+# indoor (basketball) jumps, IMA jumps (both IMA types, which carry jump height
+# where Catapult supplies it) and the 10 Hz sensor stream - and lines them up on
+# one clock so they can be checked against video. Nothing here is stored.
+LAB_EVENT_CHOICES <- c("Indoor jumps (basketball)" = "basketball",
+                       "IMA jumps (ima_jump)" = "ima_jump",
+                       "IMA jumps, machine-learning version (ima_jump_ml)" = "ima_jump_ml")
+
+# Turns whatever Catapult returns into one plain data frame: opens the 'data'
+# list-column, flattens nested columns, and writes any leftover list-columns as
+# text so the result can go straight into a CSV.
+lab_tidy <- function(res) {
+  tryCatch({
+    if (is.null(res) || length(res) == 0) return(NULL)
+    x <- if (is.data.frame(res)) res else tryCatch(as_tibble(res), error = function(e) res$data)
+    if (is.null(x) || NROW(x) == 0) return(NULL)
+    keep_outer <- intersect(c("device_id", "stream_type"), colnames(x))
+    if ("data" %in% colnames(x)) {
+      inner <- x[["data"]]
+      inner <- if (is.data.frame(inner)) inner else dplyr::bind_rows(inner)
+      if (nrow(inner) == 0) return(NULL)
+      for (k in keep_outer) inner[[k]] <- rep(as.character(x[[k]][1]), nrow(inner))
+      x <- inner
+    }
+    x <- as.data.frame(x, stringsAsFactors = FALSE)
+    x <- tryCatch(jsonlite::flatten(x), error = function(e) x)
+    # A column that is a list of one-row data frames: spread it into ordinary columns.
+    for (nm in colnames(x)) {
+      v <- x[[nm]]
+      if (is.list(v) && length(v) > 0 && all(vapply(v, is.data.frame, logical(1)))) {
+        sub <- dplyr::bind_rows(v)
+        if (nrow(sub) == nrow(x)) {
+          colnames(sub) <- paste0(nm, ".", colnames(sub))
+          x[[nm]] <- NULL
+          x <- cbind(x, as.data.frame(sub, stringsAsFactors = FALSE))
+        }
+      }
+    }
+    for (nm in colnames(x)) {
+      if (is.list(x[[nm]])) {
+        x[[nm]] <- vapply(x[[nm]], function(z) {
+          if (is.null(z) || length(z) == 0) "" else as.character(jsonlite::toJSON(z, auto_unbox = TRUE))
+        }, character(1))
+      }
+    }
+    x
+  }, error = function(e) NULL)
+}
+
+lab_fetch_events <- function(token, activity_id, athlete_id, type) {
+  url <- paste0(BASE_URL, "/activities/", activity_id, "/athletes/", athlete_id, "/events")
+  d <- lab_tidy(catapult_get(url, token, query = list(event_types = type)))
+  if (is.null(d)) return(NULL)
+  colnames(d) <- sub(paste0("^", type, "\\."), "", colnames(d))
+  d
+}
+
+# The 10 Hz sensor request is the one part whose exact form I couldn't confirm,
+# so it tries a few variants and reports what each one did.
+lab_fetch_sensor <- function(token, activity_id, athlete_id) {
+  base <- paste0(BASE_URL, "/activities/", activity_id, "/athletes/", athlete_id)
+  attempts <- list(
+    list(path = "/sensor", query = list()),
+    list(path = "/sensor", query = list(parameters = "ts,x,y,lat,long,v,a,o,hr,pl,sl,mp,alt,pq,hdop,rv")),
+    list(path = "/sensor_data", query = list())
+  )
+  notes <- character()
+  for (a in attempts) {
+    label <- paste0(a$path, if (length(a$query) > 0) " (with parameter list)" else "")
+    res <- tryCatch(catapult_get(paste0(base, a$path), token, query = a$query),
+                    error = function(e) { notes <<- c(notes, paste0(label, " -> ", substr(conditionMessage(e), 1, 300))); NULL })
+    if (is.null(res)) next
+    d <- lab_tidy(res)
+    if (is.null(d)) {
+      notes <- c(notes, paste0(label, " -> request worked but returned no rows"))
+      return(list(data = NULL, notes = notes))
+    }
+    notes <- c(notes, paste0(label, " -> OK"))
+    return(list(data = d, notes = notes))
+  }
+  list(data = NULL, notes = notes)
+}
+
+# Stacks the event sources and the 10 Hz rows into one table on a shared clock.
+# Event columns get an "ev_" prefix and sensor columns a "hz10_" prefix, so a
+# 100 Hz export can be added later (e.g. with "hz100_") without clashing.
+lab_assemble <- function(act, who, ev_list, sensor) {
+  parts <- list()
+  for (ty in names(ev_list)) {
+    d <- ev_list[[ty]]
+    if (is.null(d) || nrow(d) == 0) next
+    st <- if ("start_time" %in% colnames(d)) suppressWarnings(as.numeric(d$start_time)) else rep(NA_real_, nrow(d))
+    en <- if ("end_time" %in% colnames(d)) suppressWarnings(as.numeric(d$end_time)) else rep(NA_real_, nrow(d))
+    rest <- d[, setdiff(colnames(d), c("start_time", "end_time")), drop = FALSE]
+    if (ncol(rest) > 0) colnames(rest) <- paste0("ev_", colnames(rest))
+    core <- data.frame(source = rep(ty, nrow(d)), time_epoch = st, end_epoch = en, stringsAsFactors = FALSE)
+    parts[[length(parts) + 1]] <- if (ncol(rest) > 0) cbind(core, rest) else core
+  }
+  if (!is.null(sensor) && nrow(sensor) > 0) {
+    ts <- if ("ts" %in% colnames(sensor)) suppressWarnings(as.numeric(sensor$ts)) else rep(NA_real_, nrow(sensor))
+    rest <- sensor[, setdiff(colnames(sensor), "ts"), drop = FALSE]
+    if (ncol(rest) > 0) colnames(rest) <- paste0("hz10_", colnames(rest))
+    core <- data.frame(source = rep("sensor_10hz", nrow(sensor)), time_epoch = ts, end_epoch = NA_real_, stringsAsFactors = FALSE)
+    parts[[length(parts) + 1]] <- if (ncol(rest) > 0) cbind(core, rest) else core
+  }
+  if (length(parts) == 0) return(NULL)
+  # Same-named columns can differ in type between sources: make those text so they can be stacked.
+  all_names <- unique(unlist(lapply(parts, colnames)))
+  for (nm in all_names) {
+    cls <- unique(unlist(lapply(parts, function(p) if (nm %in% colnames(p)) class(p[[nm]])[1])))
+    cls <- ifelse(cls %in% c("integer", "numeric"), "numeric", cls)
+    if (length(unique(cls)) > 1) {
+      parts <- lapply(parts, function(p) { if (nm %in% colnames(p)) p[[nm]] <- as.character(p[[nm]]); p })
+    }
+  }
+  out <- as.data.frame(dplyr::bind_rows(parts), stringsAsFactors = FALSE)
+  t0 <- suppressWarnings(as.numeric(act$start_time[1]))
+  out$activity <- act$name[1]
+  out$athlete <- who
+  out$time_local <- format(as.POSIXct(out$time_epoch, origin = "1970-01-01", tz = "UTC"), "%Y-%m-%d %H:%M:%OS2", tz = LOCAL_TZ)
+  out$t_session_s <- round(out$time_epoch - t0, 2)
+  out$duration_s <- round(out$end_epoch - out$time_epoch, 3)
+  # Blank columns to fill in from the video (on the jump rows).
+  out$video_is_jump <- ""
+  out$video_jump_type <- ""
+  out$video_notes <- ""
+  out <- out[order(out$time_epoch), , drop = FALSE]
+  first <- c("activity", "athlete", "source", "time_local", "time_epoch", "t_session_s", "end_epoch", "duration_s",
+             "video_is_jump", "video_jump_type", "video_notes")
+  out[, c(first, setdiff(colnames(out), first)), drop = FALSE]
+}
+
 # ---------- UI ----------
 
 theme <- bs_theme(
@@ -695,6 +828,33 @@ ui <- page_sidebar(
       card(
         card_header("Age by age"),
         DTOutput("age_table")
+      )
+    ),
+    nav_panel(
+      "Jump lab",
+      card(
+        card_header("Jump lab - one session, one athlete, one CSV"),
+        tags$small("For checking jump detection against video. Pick a session and an athlete, tick what to pull, then click Pull data. You get the indoor (basketball) jumps, both IMA jump types (with jump height where Catapult supplies it) and the 10 Hz sensor data on one clock (Adelaide time plus epoch seconds), with blank columns to fill in from the video. Nothing is saved to the database. The 100 Hz export from the OpenField Console isn't available through the API - export it for the same athlete and session and keep it alongside this CSV; the two line up on the epoch time."),
+        div(class = "d-flex flex-wrap align-items-end gap-3 pt-2",
+            dateRangeInput("lab_dates", "Find sessions between", start = today_local() - 14, end = today_local(), width = "300px"),
+            div(class = "mb-3", actionButton("lab_find", "List sessions", class = "btn-secondary"))),
+        div(class = "d-flex flex-wrap gap-3",
+            selectInput("lab_activity", "Session", choices = c("Click 'List sessions' first" = ""), width = "460px"),
+            selectInput("lab_athlete", "Athlete", choices = c("Choose a session first" = ""), width = "300px")),
+        checkboxGroupInput("lab_events", "Jump events to pull", choices = LAB_EVENT_CHOICES, selected = unname(LAB_EVENT_CHOICES)),
+        checkboxInput("lab_sensor", "10 Hz sensor data (can be large for a long session)", value = TRUE),
+        actionButton("lab_pull", "Pull data", class = "btn-primary")
+      ),
+      card(
+        card_header("What Catapult returned"),
+        verbatimTextOutput("lab_summary"),
+        div(class = "d-flex flex-wrap gap-2 pt-2",
+            downloadButton("lab_download", "Download CSV (everything)"),
+            downloadButton("lab_download_events", "Download jump events only"))
+      ),
+      card(
+        card_header("Jump events (first 200 rows)"),
+        DTOutput("lab_preview")
       )
     )
   )
@@ -1677,6 +1837,139 @@ server <- function(input, output, session) {
           )
       }
       write.csv(out, file, row.names = FALSE, na = "")
+    }
+  )
+
+  # ---------- Jump lab ----------
+  lab_acts <- reactiveVal(NULL)
+  lab_athlete_names <- reactiveVal(character())
+  lab_result <- reactiveVal(NULL)
+
+  observeEvent(input$lab_find, {
+    if (!nzchar(token)) { showNotification("No Catapult token found.", type = "error"); return() }
+    a <- NULL
+    withProgress(message = "Listing sessions...", value = 0.3, {
+      a <- tryCatch(catapult_get(paste0(BASE_URL, "/activities"), token),
+                    error = function(e) { showNotification(paste("Could not list sessions:", substr(conditionMessage(e), 1, 200)), type = "error", duration = 10); NULL })
+    })
+    if (is.null(a) || safe_nrow(a) == 0 || !is.data.frame(a)) return()
+    a$date <- to_local_date(a$start_time)
+    a <- a[a$date >= input$lab_dates[1] & a$date <= input$lab_dates[2], , drop = FALSE]
+    if (nrow(a) == 0) {
+      showNotification("No sessions in that date range.", type = "warning")
+      updateSelectInput(session, "lab_activity", choices = c("No sessions in that range" = ""))
+      return()
+    }
+    a <- a[order(a$start_time, decreasing = TRUE), , drop = FALSE]
+    lab_acts(a[, c("id", "name", "start_time", "date")])
+    updateSelectInput(session, "lab_activity",
+                      choices = c("Choose a session" = "", setNames(as.character(a$id), paste0(format(a$date, "%a %d %b %Y"), " - ", a$name))))
+  })
+
+  observeEvent(input$lab_activity, {
+    req(nzchar(input$lab_activity))
+    at <- tryCatch(catapult_get(paste0(BASE_URL, "/activities/", input$lab_activity, "/athletes"), token),
+                   error = function(e) { showNotification(paste("Could not list athletes:", substr(conditionMessage(e), 1, 200)), type = "error", duration = 10); NULL })
+    if (!is.null(at) && !is.data.frame(at)) at <- tryCatch(as_tibble(at), error = function(e) NULL)
+    if (safe_nrow(at) == 0) {
+      updateSelectInput(session, "lab_athlete", choices = c("No athletes in this session" = ""))
+      return()
+    }
+    nm <- if ("name" %in% colnames(at)) as.character(at$name)
+          else if (all(c("first_name", "last_name") %in% colnames(at))) paste(at$first_name, at$last_name)
+          else as.character(at$id)
+    ch <- setNames(as.character(at$id), nm)
+    ch <- ch[order(names(ch))]
+    lab_athlete_names(ch)
+    updateSelectInput(session, "lab_athlete", choices = c("Choose an athlete" = "", ch))
+  }, ignoreInit = TRUE)
+
+  observeEvent(input$lab_pull, {
+    if (!nzchar(token)) { showNotification("No Catapult token found.", type = "error"); return() }
+    if (is.null(input$lab_activity) || !nzchar(input$lab_activity) || is.null(input$lab_athlete) || !nzchar(input$lab_athlete)) {
+      showNotification("Choose a session and an athlete first.", type = "warning")
+      return()
+    }
+    types <- input$lab_events
+    want_sensor <- isTRUE(input$lab_sensor)
+    if (length(types) == 0 && !want_sensor) {
+      showNotification("Tick at least one thing to pull.", type = "warning")
+      return()
+    }
+    acts <- lab_acts()
+    act <- acts[acts$id == input$lab_activity, , drop = FALSE]
+    nms <- lab_athlete_names()
+    who <- if (input$lab_athlete %in% nms) names(nms)[match(input$lab_athlete, nms)] else input$lab_athlete
+    ev <- list()
+    sensor <- NULL
+    notes <- character()
+    withProgress(message = "Pulling from Catapult...", value = 0, {
+      n_steps <- length(types) + as.integer(want_sensor)
+      step <- 0
+      for (ty in types) {
+        step <- step + 1
+        setProgress(step / (n_steps + 1), detail = ty)
+        r <- tryCatch(list(ok = TRUE, d = lab_fetch_events(token, input$lab_activity, input$lab_athlete, ty)),
+                      error = function(e) list(ok = FALSE, msg = substr(conditionMessage(e), 1, 300)))
+        if (!r$ok) {
+          notes <- c(notes, paste0(ty, ": request failed - ", r$msg))
+        } else if (is.null(r$d)) {
+          notes <- c(notes, paste0(ty, ": no events returned"))
+        } else {
+          ev[[ty]] <- r$d
+          notes <- c(notes, paste0(ty, ": ", nrow(r$d), " events. Columns: ", paste(colnames(r$d), collapse = ", ")))
+        }
+      }
+      if (want_sensor) {
+        setProgress(n_steps / (n_steps + 1), detail = "10 Hz sensor data")
+        s <- lab_fetch_sensor(token, input$lab_activity, input$lab_athlete)
+        sensor <- s$data
+        notes <- c(notes, "10 Hz sensor data:", paste0("  ", s$notes))
+        if (!is.null(sensor)) notes <- c(notes, paste0("  ", nrow(sensor), " rows. Columns: ", paste(colnames(sensor), collapse = ", ")))
+      }
+    })
+    out <- lab_assemble(act, who, ev, sensor)
+    lab_result(list(all = out, notes = notes, who = who, act = act))
+  })
+
+  output$lab_summary <- renderText({
+    r <- lab_result()
+    if (is.null(r)) return("Nothing pulled yet. Choose a session and an athlete, then click Pull data.")
+    n_ev <- if (is.null(r$all)) 0 else sum(r$all$source != "sensor_10hz")
+    paste(c(paste0("Session: ", r$act$name[1], "   Athlete: ", r$who), r$notes,
+            if (is.null(r$all)) "Nothing came back, so there is no CSV to download."
+            else paste0("CSV: ", nrow(r$all), " rows, ", n_ev, " of them jump events.")), collapse = "\n")
+  })
+
+  output$lab_preview <- renderDT({
+    r <- lab_result()
+    req(!is.null(r), !is.null(r$all))
+    d <- r$all[r$all$source != "sensor_10hz", , drop = FALSE]
+    req(nrow(d) > 0)
+    d <- d[, !vapply(d, function(x) all(is.na(x) | x %in% ""), logical(1)), drop = FALSE]
+    d <- d[, setdiff(colnames(d), c("activity", "athlete", "time_epoch", "end_epoch", "video_is_jump", "video_jump_type", "video_notes")), drop = FALSE]
+    datatable(utils::head(d, 200), rownames = FALSE, options = list(pageLength = 10, scrollX = TRUE, dom = "tp"))
+  })
+
+  lab_filename <- function(suffix) {
+    r <- lab_result()
+    clean <- function(x) gsub("^_|_$", "", gsub("[^A-Za-z0-9]+", "_", x))
+    paste0(if (is.null(r)) "jump_lab" else paste0(clean(r$who), "_", clean(r$act$name[1])), "_", suffix, "_", format(today_local(), "%Y%m%d"), ".csv")
+  }
+  output$lab_download <- downloadHandler(
+    filename = function() lab_filename("all"),
+    content = function(file) {
+      r <- lab_result()
+      if (is.null(r) || is.null(r$all)) writeLines("Pull data first", file)
+      else write.csv(r$all, file, row.names = FALSE, na = "")
+    }
+  )
+  output$lab_download_events <- downloadHandler(
+    filename = function() lab_filename("events"),
+    content = function(file) {
+      r <- lab_result()
+      if (is.null(r) || is.null(r$all)) writeLines("Pull data first", file)
+      else write.csv(r$all[r$all$source != "sensor_10hz", , drop = FALSE], file, row.names = FALSE, na = "")
     }
   )
 }
