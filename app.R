@@ -1090,7 +1090,9 @@ LOC_COUNTRY <- c(
   "port moresby" = "PG", "thimphu" = "BT", "rarotonga" = "CK", "cook islands" = "CK", "maputo" = "MZ", "kigali" = "RW",
   "entebbe" = "UG", "kampala" = "UG", "bujumbura" = "BI", "juan dolio" = "DO", "punta cana" = "DO",
   "samila" = "TH", "raja ampat" = "ID", "nuvali" = "PH", "pingtung" = "TW", "shangluo" = "CN", "nayarit" = "MX",
-  "joao pessoa" = "BR", "jo\u00e3o pessoa" = "BR", "saquarema" = "BR"
+  "joao pessoa" = "BR", "jo\u00e3o pessoa" = "BR", "saquarema" = "BR",
+  "jo\u00e3o pesso" = "BR", "joao pesso" = "BR", "yunyang" = "CN",
+  "bhubeneswar" = "IN", "bhubaneswar" = "IN", "bhubaneshwar" = "IN", "bhubenswar" = "IN", "bhubneswar" = "IN"
 )
 COUNTRY_NAME <- c(AU = "Australia", NZ = "New Zealand", QA = "Qatar", JP = "Japan", TH = "Thailand", CN = "China", ID = "Indonesia", MY = "Malaysia", SG = "Singapore", PH = "Philippines", VN = "Vietnam", TW = "Chinese Taipei", KR = "South Korea", HK = "Hong Kong", IN = "India", KZ = "Kazakhstan", AE = "United Arab Emirates", OM = "Oman", SA = "Saudi Arabia", IR = "Iran", IL = "Israel", TR = "Turkey", CH = "Switzerland", CZ = "Czech Republic", DE = "Germany", AT = "Austria", PL = "Poland", IT = "Italy", FR = "France", NL = "Netherlands", BE = "Belgium", PT = "Portugal", ES = "Spain", SE = "Sweden", NO = "Norway", DK = "Denmark", FI = "Finland", EE = "Estonia", LV = "Latvia", LT = "Lithuania", HU = "Hungary", RO = "Romania", BG = "Bulgaria", RS = "Serbia", HR = "Croatia", SI = "Slovenia", SK = "Slovakia", GR = "Greece", CY = "Cyprus", MT = "Malta", GB = "United Kingdom", IE = "Ireland", RU = "Russia", UA = "Ukraine", GE = "Georgia", MX = "Mexico", CA = "Canada", US = "United States", BR = "Brazil", CL = "Chile", AR = "Argentina", UY = "Uruguay", PE = "Peru", CO = "Colombia", PY = "Paraguay", VE = "Venezuela", ZA = "South Africa", EG = "Egypt", MA = "Morocco", TN = "Tunisia", KE = "Kenya", NG = "Nigeria", FJ = "Fiji", WS = "Samoa", PG = "Papua New Guinea", BT = "Bhutan", CK = "Cook Islands", MZ = "Mozambique", RW = "Rwanda", UG = "Uganda", BI = "Burundi", DO = "Dominican Republic")
 # Flags as small inline SVG pictures (so they show on every computer, unlike flag emoji).
