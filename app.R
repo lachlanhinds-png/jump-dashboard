@@ -1840,8 +1840,8 @@ server <- function(input, output, session) {
       if (is.null(hi_in) || is.na(hi_in)) y_hi <- y_hi + (0.12 + 0.08 * (n_rows - 1)) * (y_hi - y_lo)
       to_data <- function(pp) y_lo + pp * (y_hi - y_lo)
       flag_imgs <- lapply(seq_len(nrow(fl)), function(i)
-        list(source = unname(FLAG_SVG[code[i]]), xref = "paper", yref = "paper", x = px[i], y = flag_top[i],
-             sizex = flag_w, sizey = 0.045, xanchor = "center", yanchor = "top", layer = "above", sizing = "contain"))
+        list(source = unname(FLAG_SVG[code[i]]), xref = "x", yref = "paper", x = centre[i] - 1, y = flag_top[i],
+             sizex = flag_w * nrow(agg), sizey = 0.045, xanchor = "center", yanchor = "top", layer = "above", sizing = "contain"))
       # Faint line from under each flag down to the top of the shaded block nearest its middle.
       flag_lines <- lapply(seq_len(nrow(fl)), function(i) {
         rows_in <- intersect(ev_idx, fl$first[i]:fl$last[i])
@@ -1869,7 +1869,8 @@ server <- function(input, output, session) {
         paper_bgcolor = "transparent", plot_bgcolor = "transparent",
         font = list(color = "#EDE3CE", size = 10),
         xaxis = list(title = "", showgrid = FALSE, automargin = TRUE, tickangle = -45, tickfont = list(size = 10),
-                     categoryorder = "array", categoryarray = agg$label),
+                     categoryorder = "array", categoryarray = agg$label,
+                     range = c(-0.5, nrow(agg) - 0.5)),   # fixed, so flags and dotted lines sit exactly over their events
         yaxis = list(title = mi$axis, showgrid = FALSE, zeroline = FALSE, automargin = TRUE, dtick = if (mi$height) 0.05 else 0.1,
                      range = c(y_lo, y_hi),
                      titlefont = list(size = 11), tickfont = list(size = 9)),
