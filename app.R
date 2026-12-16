@@ -1089,7 +1089,8 @@ LOC_COUNTRY <- c(
   "lagos" = "NG", "abuja" = "NG", "nadi" = "FJ", "suva" = "FJ", "denarau" = "FJ", "apia" = "WS",
   "port moresby" = "PG", "thimphu" = "BT", "rarotonga" = "CK", "cook islands" = "CK", "maputo" = "MZ", "kigali" = "RW",
   "entebbe" = "UG", "kampala" = "UG", "bujumbura" = "BI", "juan dolio" = "DO", "punta cana" = "DO",
-  "samila" = "TH", "raja ampat" = "ID", "nuvali" = "PH", "pingtung" = "TW", "shangluo" = "CN", "nayarit" = "MX"
+  "samila" = "TH", "raja ampat" = "ID", "nuvali" = "PH", "pingtung" = "TW", "shangluo" = "CN", "nayarit" = "MX",
+  "joao pessoa" = "BR", "jo\u00e3o pessoa" = "BR", "saquarema" = "BR"
 )
 COUNTRY_NAME <- c(AU = "Australia", NZ = "New Zealand", QA = "Qatar", JP = "Japan", TH = "Thailand", CN = "China", ID = "Indonesia", MY = "Malaysia", SG = "Singapore", PH = "Philippines", VN = "Vietnam", TW = "Chinese Taipei", KR = "South Korea", HK = "Hong Kong", IN = "India", KZ = "Kazakhstan", AE = "United Arab Emirates", OM = "Oman", SA = "Saudi Arabia", IR = "Iran", IL = "Israel", TR = "Turkey", CH = "Switzerland", CZ = "Czech Republic", DE = "Germany", AT = "Austria", PL = "Poland", IT = "Italy", FR = "France", NL = "Netherlands", BE = "Belgium", PT = "Portugal", ES = "Spain", SE = "Sweden", NO = "Norway", DK = "Denmark", FI = "Finland", EE = "Estonia", LV = "Latvia", LT = "Lithuania", HU = "Hungary", RO = "Romania", BG = "Bulgaria", RS = "Serbia", HR = "Croatia", SI = "Slovenia", SK = "Slovakia", GR = "Greece", CY = "Cyprus", MT = "Malta", GB = "United Kingdom", IE = "Ireland", RU = "Russia", UA = "Ukraine", GE = "Georgia", MX = "Mexico", CA = "Canada", US = "United States", BR = "Brazil", CL = "Chile", AR = "Argentina", UY = "Uruguay", PE = "Peru", CO = "Colombia", PY = "Paraguay", VE = "Venezuela", ZA = "South Africa", EG = "Egypt", MA = "Morocco", TN = "Tunisia", KE = "Kenya", NG = "Nigeria", FJ = "Fiji", WS = "Samoa", PG = "Papua New Guinea", BT = "Bhutan", CK = "Cook Islands", MZ = "Mozambique", RW = "Rwanda", UG = "Uganda", BI = "Burundi", DO = "Dominican Republic")
 # Flags as small inline SVG pictures (so they show on every computer, unlike flag emoji).
@@ -1197,21 +1198,36 @@ mode_chr <- function(x) {
   if (length(x) == 0) NA_character_ else names(sort(table(x), decreasing = TRUE))[1]
 }
 
-# One block per event: a run of rows (in plotted order) in the same place, kept only when it holds a
-# match / event row, and running from its first to its last event row. Returns loc, first, last.
-event_flag_blocks <- function(loc, event) {
+# One block per event. An event starts at a match / event row (Qual, Pool ...) and keeps going, in the
+# same place, until its last match / event row (Rnd, Quarter, Semi, Bronze, Gold). A short training
+# session in between that has no Qual / Pool in its name (and no different place) stays inside the
+# same block, so it is one event with one flag, not two. At most max_between such rows (and, when
+# dates are known, at most max_days between match rows) can be bridged. Returns loc, first, last
+# (row numbers in plotted order; every row from first to last belongs to the event).
+event_flag_blocks <- function(loc, event, date = NULL, max_between = 3, max_days = 10) {
   n <- length(loc)
+  ev <- which(event & !is.na(loc))
+  if (length(ev) == 0) return(NULL)
+  has_date <- !is.null(date) && length(date) == n && all(is.finite(date))
   out <- list()
-  i <- 1
-  while (i <= n) {
-    if (is.na(loc[i])) { i <- i + 1; next }
-    j <- i
-    while (j < n && !is.na(loc[j + 1]) && tolower(loc[j + 1]) == tolower(loc[i])) j <- j + 1
-    ev <- which(event[i:j]) + i - 1
-    if (length(ev) > 0) out[[length(out) + 1]] <- data.frame(loc = loc[ev[1]], first = min(ev), last = max(ev), stringsAsFactors = FALSE)
-    i <- j + 1
+  cur_first <- ev[1]; cur_last <- ev[1]; cur_loc <- loc[ev[1]]
+  close_block <- function() {
+    out[[length(out) + 1]] <<- data.frame(loc = cur_loc, first = cur_first, last = cur_last, stringsAsFactors = FALSE)
   }
-  if (length(out) > 0) do.call(rbind, out) else NULL
+  for (e in ev[-1]) {
+    between <- if (e - cur_last > 1) (cur_last + 1):(e - 1) else integer(0)
+    same_place <- tolower(loc[e]) == tolower(cur_loc)
+    clean_gap <- all(is.na(loc[between]) | tolower(loc[between]) == tolower(cur_loc))
+    short_gap <- length(between) <= max_between && (!has_date || (date[e] - date[cur_last]) <= max_days)
+    if (same_place && clean_gap && short_gap) {
+      cur_last <- e
+    } else {
+      close_block()
+      cur_first <- e; cur_last <- e; cur_loc <- loc[e]
+    }
+  }
+  close_block()
+  do.call(rbind, out)
 }
 
 # ---------- server ----------
@@ -1539,7 +1555,7 @@ server <- function(input, output, session) {
         left_join(ewma_weekly(), by = "week") %>%
         left_join(ev_w, by = "week")
       data.frame(label = w$week_label, hover = paste0("Week ", w$week_range, " (", w$sessions, " sessions)"),
-                 event = !is.na(w$event) & w$event, loc = w$loc,
+                 event = !is.na(w$event) & w$event, loc = w$loc, date = NA_real_,
                  jumps = w$jumps, high_jumps = w$high_jumps,
                  max_time_s = w$max_time_s, avg_time_s = w$avg_time_s,
                  chronic = as.numeric(w$chronic), acwr = as.numeric(w$acwr),
@@ -1556,6 +1572,7 @@ server <- function(input, output, session) {
       lab <- ifelse(cnt > 1, paste0(lab, " (", idx, ")"), lab)
       data.frame(label = lab, hover = paste0(s$activity_name, " - ", format(s$date, "%a %d %b")),
                  event = is_event_name(s$activity_name), loc = extract_location(s$activity_name),
+                 date = as.numeric(s$date),
                  jumps = s$jumps, high_jumps = s$high_jumps,
                  max_time_s = s$max_time_s, avg_time_s = s$avg_time_s,
                  chronic = as.numeric(s$chronic), acwr = as.numeric(s$acwr),
@@ -1680,7 +1697,7 @@ server <- function(input, output, session) {
   output$flag_note <- renderText({
     agg <- tryCatch(plot_data(), error = function(e) NULL)
     if (is.null(agg)) return("")
-    fl <- event_flag_blocks(agg$loc, agg$event)
+    fl <- event_flag_blocks(agg$loc, agg$event, agg$date, if (is_week()) 1 else 3, 10)
     if (is.null(fl)) return("")
     unk <- unique(fl$loc[is.na(LOC_COUNTRY[tolower(fl$loc)])])
     if (length(unk) == 0) "" else paste0("No flag shown for: ", paste(unk, collapse = ", "), " (place not in the flag list yet).")
@@ -1754,7 +1771,12 @@ server <- function(input, output, session) {
     # peak stands out. Neighbouring sessions join up into one band. x positions on a category
     # axis are 0, 1, 2 ... so row i sits at i - 1.
     top_y <- if (show_ew) ifelse(is.na(agg$ew_max), agg$max_time_s, agg$ew_max) else agg$max_time_s
-    ev_idx <- which(agg$event & is.finite(top_y) & top_y > y_lo)
+    # One flag block per event; every row inside a block is shaded, so a short training session
+    # during an event joins the two shaded parts into one.
+    fl_all <- event_flag_blocks(agg$loc, agg$event, agg$date, if (is_week()) 1 else 3, 10)
+    shade_rows <- which(agg$event)
+    if (!is.null(fl_all)) shade_rows <- union(shade_rows, unlist(lapply(seq_len(nrow(fl_all)), function(b) fl_all$first[b]:fl_all$last[b])))
+    ev_idx <- sort(shade_rows[is.finite(top_y[shade_rows]) & top_y[shade_rows] > y_lo])
     ev_fill <- "rgba(176,156,255,0.32)"
     ev_shapes <- lapply(ev_idx, function(i) {
       list(type = "rect", xref = "x", yref = "y", x0 = i - 1.5, x1 = i - 0.5, y0 = y_lo, y1 = top_y[i],
@@ -1773,7 +1795,7 @@ server <- function(input, output, session) {
     # put on different rows, one above the other.
     flag_imgs <- list()
     flag_lines <- list()
-    fl <- event_flag_blocks(agg$loc, agg$event)
+    fl <- fl_all
     if (!is.null(fl)) {
       code <- unname(LOC_COUNTRY[tolower(fl$loc)])
       keep <- !is.na(code) & code %in% names(FLAG_SVG)
