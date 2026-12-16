@@ -920,7 +920,7 @@ ui <- page_sidebar(
           conditionalPanel("input.view_mode == 'week'",
             numericInput("ewma_half_week", "Smoothing half-life (weeks)", value = 2, min = 0.5, max = 26, step = 0.5, width = "190px")),
           tags$small(style = "flex:1; min-width:260px; padding-bottom:12px;",
-            "Thick lines are an exponentially weighted moving average of Max and Average (top N): a session or week from one half-life ago counts half as much as the latest. Longer half-life = smoother but slower to react. Days or weeks with no jumps are skipped, not counted as zero. The raw values stay as the faded lines. Purple shading marks match / event sessions (names containing Qual, Pool, Rnd, Quarter, Semi, Bronze or Gold), from the top of the Max smoothed trend down to the axis. The white line is the acute:chronic ratio of high jumps, on its own axis at the far right: in the day view it is the average per day over the last 7 days divided by the average per day over the 28 days before those; in the week view it is this week's high jumps divided by the average of the 4 full weeks before it (so the current week reads low until it is complete). It is blank until enough history exists. Its axis runs 0 to 2 (anything higher runs off the chart; the hover still shows it) and the red line marks the 1.4 limit. The flag above each purple block is the country of that event, taken from the place name in the session name (the text after the dash).")),
+            "Thick lines are an exponentially weighted moving average of Max and Average (top N): a session or week from one half-life ago counts half as much as the latest. Longer half-life = smoother but slower to react. Days or weeks with no jumps are skipped, not counted as zero. The raw values stay as the faded lines. Purple shading marks match / event sessions (names containing Qual, Pool, Rnd, Quarter, Semi, Bronze or Gold), from the top of the Max smoothed trend down to the axis. The flag over each purple block is the country of that event, taken from the place name in the session name (the text after the dash); a faint line runs from the flag down to the shading, and flags of events that sit close together are stacked on different rows.")),
       plotlyOutput("trend_plot", height = 680),
       tags$small(style = "padding: 0 14px 10px;", textOutput("flag_note"))
     ),
@@ -1088,7 +1088,8 @@ LOC_COUNTRY <- c(
   "tunis" = "TN", "hammamet" = "TN", "sousse" = "TN", "diani" = "KE", "nairobi" = "KE", "mombasa" = "KE",
   "lagos" = "NG", "abuja" = "NG", "nadi" = "FJ", "suva" = "FJ", "denarau" = "FJ", "apia" = "WS",
   "port moresby" = "PG", "thimphu" = "BT", "rarotonga" = "CK", "cook islands" = "CK", "maputo" = "MZ", "kigali" = "RW",
-  "entebbe" = "UG", "kampala" = "UG", "bujumbura" = "BI", "juan dolio" = "DO", "punta cana" = "DO"
+  "entebbe" = "UG", "kampala" = "UG", "bujumbura" = "BI", "juan dolio" = "DO", "punta cana" = "DO",
+  "samila" = "TH", "raja ampat" = "ID", "nuvali" = "PH", "pingtung" = "TW", "shangluo" = "CN", "nayarit" = "MX"
 )
 COUNTRY_NAME <- c(AU = "Australia", NZ = "New Zealand", QA = "Qatar", JP = "Japan", TH = "Thailand", CN = "China", ID = "Indonesia", MY = "Malaysia", SG = "Singapore", PH = "Philippines", VN = "Vietnam", TW = "Chinese Taipei", KR = "South Korea", HK = "Hong Kong", IN = "India", KZ = "Kazakhstan", AE = "United Arab Emirates", OM = "Oman", SA = "Saudi Arabia", IR = "Iran", IL = "Israel", TR = "Turkey", CH = "Switzerland", CZ = "Czech Republic", DE = "Germany", AT = "Austria", PL = "Poland", IT = "Italy", FR = "France", NL = "Netherlands", BE = "Belgium", PT = "Portugal", ES = "Spain", SE = "Sweden", NO = "Norway", DK = "Denmark", FI = "Finland", EE = "Estonia", LV = "Latvia", LT = "Lithuania", HU = "Hungary", RO = "Romania", BG = "Bulgaria", RS = "Serbia", HR = "Croatia", SI = "Slovenia", SK = "Slovakia", GR = "Greece", CY = "Cyprus", MT = "Malta", GB = "United Kingdom", IE = "Ireland", RU = "Russia", UA = "Ukraine", GE = "Georgia", MX = "Mexico", CA = "Canada", US = "United States", BR = "Brazil", CL = "Chile", AR = "Argentina", UY = "Uruguay", PE = "Peru", CO = "Colombia", PY = "Paraguay", VE = "Venezuela", ZA = "South Africa", EG = "Egypt", MA = "Morocco", TN = "Tunisia", KE = "Kenya", NG = "Nigeria", FJ = "Fiji", WS = "Samoa", PG = "Papua New Guinea", BT = "Bhutan", CK = "Cook Islands", MZ = "Mozambique", RW = "Rwanda", UG = "Uganda", BI = "Burundi", DO = "Dominican Republic")
 # Flags as small inline SVG pictures (so they show on every computer, unlike flag emoji).
@@ -1747,22 +1748,6 @@ server <- function(input, output, session) {
                   text = ~hover, hovertemplate = paste0("<b>%{text}</b><br>Average trend: %{y:.2f} ", u, "<extra></extra>"),
                   line = list(color = "#4FB3A9", width = 4.5, shape = "spline", smoothing = 0.6))
     }
-    # Acute:chronic ratio of high jumps, on its own right-hand axis (y3). Weekly: this week over the
-    # 4 weeks before. Daily: the last 7 days over the 28 days before those.
-    show_acwr <- any(is.finite(agg$acwr))
-    acwr_hi <- 2
-    if (show_acwr) {
-      acwr_hi <- 2   # axis top: anything above 2.0 runs off the chart (its value is still in the hover)
-      acwr_name <- if (is_week()) "Acute:chronic (this week / previous 4 weeks)" else "Acute:chronic (last 7 days / 28 days before)"
-      p <- p %>% add_trace(y = ~acwr, name = acwr_name, type = "scatter", mode = "lines+markers", yaxis = "y3",
-                connectgaps = FALSE, text = ~hover,
-                hovertemplate = "<b>%{text}</b><br>Acute:chronic: %{y:.2f}<extra></extra>",
-                line = list(color = "#F2F2F2", width = 2.5, shape = "spline", smoothing = 0.4),
-                marker = list(color = "#F2F2F2", size = 5)) %>%
-        # Legend key for the 1.4 limit line (the line itself is a shape across the whole plot).
-        add_trace(x = agg$label[1], y = -1, yaxis = "y3", type = "scatter", mode = "lines", hoverinfo = "skip",
-                  name = "Acute:chronic limit (1.4)", line = list(color = "#FF5A4F", width = 2))
-    }
     # Shaded blocks behind match / event sessions (names with Qual, Pool, Rnd, Quarter, Semi,
     # Bronze, Gold): each runs from the top of the Max smoothed trend (the raw Max when the
     # trend is off or blank there) down to the bottom of the axis, so where the aim was to
@@ -1782,13 +1767,12 @@ server <- function(input, output, session) {
                            name = "Match / event session", hoverinfo = "skip", showlegend = TRUE,
                            marker = list(symbol = "square", size = 12, color = "rgba(176,156,255,0.6)"))
     }
-    # Limit line at 1.4 on the acute:chronic axis, across the whole plot width.
-    dom_hi <- if (show_acwr) 0.92 else 1
-    lim_shape <- if (show_acwr) list(list(type = "line", xref = "paper", yref = "y3", x0 = 0, x1 = dom_hi,
-                                          y0 = 1.4, y1 = 1.4, line = list(color = "#FF5A4F", width = 2), layer = "above")) else list()
-    # One flag above each event block (a run of match / event sessions in one place), drawn as a
-    # picture so it shows on any computer. The place comes from the session name (see extract_location).
+    # One flag per event block (a run of match / event sessions in one place), drawn as a picture so it
+    # shows on any computer, over the middle of the event, with a faint line down to the shading. The
+    # place comes from the session name (see extract_location). Flags that would overlap sideways are
+    # put on different rows, one above the other.
     flag_imgs <- list()
+    flag_lines <- list()
     fl <- event_flag_blocks(agg$loc, agg$event)
     if (!is.null(fl)) {
       code <- unname(LOC_COUNTRY[tolower(fl$loc)])
@@ -1797,40 +1781,62 @@ server <- function(input, output, session) {
     }
     if (!is.null(fl) && nrow(fl) > 0) {
       centre <- (fl$first + fl$last) / 2
-      px <- dom_hi * (centre - 0.5) / nrow(agg)   # category i sits at (i - 0.5) / n of the plot width
+      px <- (centre - 0.5) / nrow(agg)   # category i sits at (i - 0.5) / n of the plot width
+      # Row for each flag: the highest row where the last flag on that row is far enough away sideways.
+      flag_w <- 0.03; row_step <- 0.065
+      row_last <- numeric(0)
+      row_of <- integer(nrow(fl))
+      for (i in order(px)) {
+        r <- 1
+        while (r <= length(row_last) && px[i] - row_last[r] < flag_w * 1.15) r <- r + 1
+        row_last[r] <- px[i]
+        row_of[i] <- r
+      }
+      n_rows <- max(row_of)
+      flag_top <- 1 - (row_of - 1) * row_step     # paper y of each flag's top edge
+      # Room above the data for the flags (unless the axis was typed in).
+      if (is.null(hi_in) || is.na(hi_in)) y_hi <- y_hi + (0.12 + 0.08 * (n_rows - 1)) * (y_hi - y_lo)
+      to_data <- function(pp) y_lo + pp * (y_hi - y_lo)
       flag_imgs <- lapply(seq_len(nrow(fl)), function(i)
-        list(source = unname(FLAG_SVG[code[i]]), xref = "paper", yref = "paper", x = px[i], y = 1,
-             sizex = 0.03, sizey = 0.045, xanchor = "center", yanchor = "top", layer = "above", sizing = "contain"))
-      # Room above the data for the flags (unless the axis was typed in), and a hover with the place.
-      if (is.null(hi_in) || is.na(hi_in)) y_hi <- y_hi + 0.12 * (y_hi - y_lo)
+        list(source = unname(FLAG_SVG[code[i]]), xref = "paper", yref = "paper", x = px[i], y = flag_top[i],
+             sizex = flag_w, sizey = 0.045, xanchor = "center", yanchor = "top", layer = "above", sizing = "contain"))
+      # Faint line from under each flag down to the top of the shaded block nearest its middle.
+      flag_lines <- lapply(seq_len(nrow(fl)), function(i) {
+        rows_in <- intersect(ev_idx, fl$first[i]:fl$last[i])
+        y_end <- y_lo
+        if (length(rows_in) > 0) {
+          nearest <- rows_in[which.min(abs(rows_in - centre[i]))]
+          y_end <- top_y[nearest]
+        }
+        list(type = "line", xref = "x", yref = "y", x0 = centre[i] - 1, x1 = centre[i] - 1,
+             y0 = to_data(flag_top[i] - 0.047), y1 = y_end,
+             line = list(color = "rgba(237,227,206,0.45)", width = 1, dash = "dot"), layer = "above")
+      })
+      # A hover with the place name over each flag.
       p <- p %>% add_trace(x = agg$label[pmax(1, pmin(nrow(agg), round(centre)))],
-                           y = rep(y_hi - 0.06 * (y_hi - y_lo), nrow(fl)), type = "scatter", mode = "markers",
+                           y = to_data(flag_top - 0.0225), type = "scatter", mode = "markers",
                            marker = list(size = 24, opacity = 0), showlegend = FALSE,
                            text = paste0(fl$loc, ", ", COUNTRY_NAME[code]),
                            hovertemplate = "%{text}<extra></extra>")
     }
     p %>%
       layout(
-        shapes = c(ev_shapes, lim_shape),
+        shapes = c(ev_shapes, flag_lines),
         images = flag_imgs,
         barmode = "group", bargap = 0.35,
         paper_bgcolor = "transparent", plot_bgcolor = "transparent",
         font = list(color = "#EDE3CE", size = 10),
         xaxis = list(title = "", showgrid = FALSE, automargin = TRUE, tickangle = -45, tickfont = list(size = 10),
-                     categoryorder = "array", categoryarray = agg$label,
-                     domain = c(0, dom_hi)),
+                     categoryorder = "array", categoryarray = agg$label),
         yaxis = list(title = mi$axis, showgrid = FALSE, zeroline = FALSE, automargin = TRUE, dtick = if (mi$height) 0.05 else 0.1,
                      range = c(y_lo, y_hi),
                      titlefont = list(size = 11), tickfont = list(size = 9)),
         yaxis2 = list(title = "# Jumps", overlaying = "y", side = "right", showgrid = FALSE, zeroline = FALSE,
                       automargin = TRUE, rangemode = "tozero", tickformat = "d",
                       titlefont = list(size = 11, color = "#8FA9BD"), tickfont = list(size = 9, color = "#8FA9BD")),
-        yaxis3 = if (show_acwr) list(title = "Acute:chronic ratio", overlaying = "y", side = "right", anchor = "free", position = 1,
-                      showgrid = FALSE, zeroline = FALSE, range = c(0, acwr_hi), dtick = 0.5, tickformat = ".1f",
-                      titlefont = list(size = 11, color = "#F2F2F2"), tickfont = list(size = 9, color = "#F2F2F2")) else NULL,
         # Legend along the top (not down the right-hand side) so the plot gets the full width.
-        legend = list(orientation = "h", x = 0, y = 1.1, font = list(size = 11)),
-        margin = list(t = 50, r = if (show_acwr) 60 else 10)
+        legend = list(orientation = "h", x = 0, y = 1.02, yanchor = "bottom", font = list(size = 11)),
+        margin = list(t = 90, r = 10)
       )
   })
 
