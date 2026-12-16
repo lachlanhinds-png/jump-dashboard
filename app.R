@@ -920,7 +920,7 @@ ui <- page_sidebar(
           conditionalPanel("input.view_mode == 'week'",
             numericInput("ewma_half_week", "Smoothing half-life (weeks)", value = 2, min = 0.5, max = 26, step = 0.5, width = "190px")),
           tags$small(style = "flex:1; min-width:260px; padding-bottom:12px;",
-            "Thick lines are an exponentially weighted moving average of Max and Average (top N): a session or week from one half-life ago counts half as much as the latest. Longer half-life = smoother but slower to react. Days or weeks with no jumps are skipped, not counted as zero. The raw values stay as the faded lines. Purple shading marks match / event sessions (names containing Qual, Pool, Rnd, Quarter, Semi, Bronze or Gold), from the top of the Max smoothed trend down to the axis.")),
+            "Thick lines are an exponentially weighted moving average of Max and Average (top N): a session or week from one half-life ago counts half as much as the latest. Longer half-life = smoother but slower to react. Days or weeks with no jumps are skipped, not counted as zero. The raw values stay as the faded lines. Purple shading marks match / event sessions (names containing Qual, Pool, Rnd, Quarter, Semi, Bronze or Gold), from the top of the Max smoothed trend down to the axis. The white line is the acute:chronic ratio of high jumps, on its own axis at the far right: in the day view it is the average per day over the last 7 days divided by the average per day over the 28 days before those; in the week view it is this week's high jumps divided by the average of the 4 full weeks before it (so the current week reads low until it is complete). It is blank until enough history exists.")),
       plotlyOutput("trend_plot", height = 680)
     ),
     card(
@@ -1219,6 +1219,13 @@ server <- function(input, output, session) {
     pad <- c(rep(0, 29), csum)
     full$chronic <- (pad[seq_along(csum) + 28] - pad[seq_along(csum)]) / 28
     full$chronic[seq_len(min(28, nrow(full)))] <- NA_real_
+    # Acute:chronic ratio: high jumps per day over the last 7 days (the day included) divided by
+    # high jumps per day over the 28 days before those 7. Blank until 35 days of history exist.
+    sh <- function(x, k) c(rep(0, k), x)[seq_along(x)]
+    acute <- csum - sh(csum, 7)
+    chron28 <- sh(csum, 7) - sh(csum, 35)
+    full$acwr <- ifelse(chron28 > 0, (acute / 7) / (chron28 / 28), NA_real_)
+    full$acwr[seq_len(min(35, nrow(full)))] <- NA_real_
     full
   })
 
@@ -1285,6 +1292,8 @@ server <- function(input, output, session) {
     pad <- c(rep(0, 5), csum)
     full$chronic <- (pad[seq_along(csum) + 4] - pad[seq_along(csum)]) / 4
     full$chronic[seq_len(min(4, nrow(full)))] <- NA_real_
+    # Acute:chronic ratio: this week's high jumps divided by the average of the 4 full weeks before it.
+    full$acwr <- ifelse(!is.na(full$chronic) & full$chronic > 0, full$high / full$chronic, NA_real_)
     full
   })
 
@@ -1328,18 +1337,18 @@ server <- function(input, output, session) {
         summarise(event = any(is_event_name(activity_name)), .groups = "drop") %>%
         rename(week = .week)
       w <- week_summary() %>%
-        left_join(chronic_weekly() %>% select(week, chronic), by = "week") %>%
+        left_join(chronic_weekly() %>% select(week, chronic, acwr), by = "week") %>%
         left_join(ewma_weekly(), by = "week") %>%
         left_join(ev_w, by = "week")
       data.frame(label = w$week_label, hover = paste0("Week ", w$week_range, " (", w$sessions, " sessions)"),
                  event = !is.na(w$event) & w$event,
                  jumps = w$jumps, high_jumps = w$high_jumps,
                  max_time_s = w$max_time_s, avg_time_s = w$avg_time_s,
-                 chronic = as.numeric(w$chronic),
+                 chronic = as.numeric(w$chronic), acwr = as.numeric(w$acwr),
                  ew_max = as.numeric(w$ew_max), ew_avg = as.numeric(w$ew_avg), stringsAsFactors = FALSE)
     } else {
       s <- session_summary() %>%
-        left_join(chronic_daily() %>% select(date, chronic), by = "date") %>%
+        left_join(chronic_daily() %>% select(date, chronic, acwr), by = "date") %>%
         left_join(ewma_daily(), by = "date")
       # Short x labels ("Tue 13 Oct") keep the chart tall; the full session name
       # is in the hover. Two sessions on one day get (1), (2).
@@ -1351,7 +1360,7 @@ server <- function(input, output, session) {
                  event = is_event_name(s$activity_name),
                  jumps = s$jumps, high_jumps = s$high_jumps,
                  max_time_s = s$max_time_s, avg_time_s = s$avg_time_s,
-                 chronic = as.numeric(s$chronic),
+                 chronic = as.numeric(s$chronic), acwr = as.numeric(s$acwr),
                  ew_max = as.numeric(s$ew_max), ew_avg = as.numeric(s$ew_avg), stringsAsFactors = FALSE)
     }
   })
@@ -1531,6 +1540,19 @@ server <- function(input, output, session) {
                   text = ~hover, hovertemplate = paste0("<b>%{text}</b><br>Average trend: %{y:.2f} ", u, "<extra></extra>"),
                   line = list(color = "#4FB3A9", width = 4.5, shape = "spline", smoothing = 0.6))
     }
+    # Acute:chronic ratio of high jumps, on its own right-hand axis (y3). Weekly: this week over the
+    # 4 weeks before. Daily: the last 7 days over the 28 days before those.
+    show_acwr <- any(is.finite(agg$acwr))
+    acwr_hi <- 2.2
+    if (show_acwr) {
+      acwr_hi <- max(2.2, ceiling(max(agg$acwr, na.rm = TRUE) * 10) / 10 + 0.1)
+      acwr_name <- if (is_week()) "Acute:chronic (this week / previous 4 weeks)" else "Acute:chronic (last 7 days / 28 days before)"
+      p <- p %>% add_trace(y = ~acwr, name = acwr_name, type = "scatter", mode = "lines+markers", yaxis = "y3",
+                connectgaps = FALSE, text = ~hover,
+                hovertemplate = "<b>%{text}</b><br>Acute:chronic: %{y:.2f}<extra></extra>",
+                line = list(color = "#F2F2F2", width = 2.5, shape = "spline", smoothing = 0.4),
+                marker = list(color = "#F2F2F2", size = 5))
+    }
     # Shaded blocks behind match / event sessions (names with Qual, Pool, Rnd, Quarter, Semi,
     # Bronze, Gold): each runs from the top of the Max smoothed trend (the raw Max when the
     # trend is off or blank there) down to the bottom of the axis, so where the aim was to
@@ -1557,16 +1579,20 @@ server <- function(input, output, session) {
         paper_bgcolor = "transparent", plot_bgcolor = "transparent",
         font = list(color = "#EDE3CE", size = 10),
         xaxis = list(title = "", showgrid = FALSE, automargin = TRUE, tickangle = -45, tickfont = list(size = 10),
-                     categoryorder = "array", categoryarray = agg$label),
+                     categoryorder = "array", categoryarray = agg$label,
+                     domain = if (show_acwr) c(0, 0.92) else c(0, 1)),
         yaxis = list(title = mi$axis, showgrid = FALSE, zeroline = FALSE, automargin = TRUE, dtick = if (mi$height) 0.05 else 0.1,
                      range = c(y_lo, y_hi),
                      titlefont = list(size = 11), tickfont = list(size = 9)),
         yaxis2 = list(title = "# Jumps", overlaying = "y", side = "right", showgrid = FALSE, zeroline = FALSE,
                       automargin = TRUE, rangemode = "tozero", tickformat = "d",
                       titlefont = list(size = 11, color = "#8FA9BD"), tickfont = list(size = 9, color = "#8FA9BD")),
+        yaxis3 = if (show_acwr) list(title = "Acute:chronic ratio", overlaying = "y", side = "right", anchor = "free", position = 1,
+                      showgrid = FALSE, zeroline = FALSE, range = c(0, acwr_hi), dtick = 0.5, tickformat = ".1f",
+                      titlefont = list(size = 11, color = "#F2F2F2"), tickfont = list(size = 9, color = "#F2F2F2")) else NULL,
         # Legend along the top (not down the right-hand side) so the plot gets the full width.
         legend = list(orientation = "h", x = 0, y = 1.1, font = list(size = 11)),
-        margin = list(t = 50)
+        margin = list(t = 50, r = if (show_acwr) 60 else 10)
       )
   })
 
